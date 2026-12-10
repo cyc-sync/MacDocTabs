@@ -1,31 +1,41 @@
 # MacDocTabs
 
-为 macOS 版 **Microsoft Excel / Word / PowerPoint** 提供原生轻量级多文档标签栏，直接嵌入到原生标题栏空隙中，无需注入进程、不强制移动或缩放窗口。
+![macOS 13.0+](https://img.shields.io/badge/macOS-13.0%2B-blue) ![Swift 5](https://img.shields.io/badge/Swift-5-orange) ![License: MIT](https://img.shields.io/badge/License-MIT-green)
 
-## 特性
+**English** | [简体中文](README_CN.md)
 
-- **原生 Swift + AppKit**：纯原生实现，无 Electron/WebView 依赖，空闲 CPU 约 0%。
-- **智能避让标题栏按钮**：自动通过 Accessibility 检测 Office 窗口顶部左右两侧工具栏按钮位置，避开红绿灯、自动保存、快速访问工具栏及右侧搜索/共享按钮；同时支持直接拖动标签栏左右边缘为每个应用单独微调并记忆宽度。
-- **丰富的标签管理**：
-  - 点击切换文档、中键关闭、双击关闭/新建（可配置）、滚轮/触控板左右滚动。
-  - **拖拽排序**、**固定标签**、**自定义别名**、**标签着色**。
-  - **未保存橙色圆点**提示、最小化窗口显示与一键还原。
-  - **全部保存**、关闭其他/右侧/全部非固定标签。
-  - **工作区会话**保存与恢复、**最近打开的文档**记录。
-- **高效快捷键**：
-  - `⌃K`：快速模糊搜索已打开文档与最近文档
-  - `⌘H`：快速隐藏 / 恢复标签栏（可在设置中关闭）
-  - `⌃Tab` / `⌃⇧Tab`：切换上/下一个标签
-  - `⌃1` ~ `⌃9`（可在设置中改为 `⌃⌥`、`⌘⌥` 或禁用）：直达指定标签
-- **按应用独立控制**：可在菜单栏或偏好设置中单独启用/禁用 Excel、Word 或 PowerPoint。
-- **状态持久化**：标签顺序、固定状态、别名、颜色、会话与最近文档保存在 `~/Library/Application Support/MacDocTabs/persistence.json`。
+A lightweight, native multi-document tab bar for **Microsoft Excel, Word, and PowerPoint** on macOS. It embeds seamlessly into the native titlebar without process injection, forced window resizing, or Electron/WebView overhead.
 
-## 系统要求
+![MacDocTabs Preview](docs/screenshot-excel.png)
 
-- macOS 13.0 (Ventura) 或更高版本
-- Xcode Command Line Tools（`xcode-select --install`，仅从源码编译时需要）
+## Features
 
-## 编译与安装
+- **Pure Swift + AppKit**: Native performance, zero third-party dependencies, and ~0% idle CPU usage.
+- **Smart Titlebar Avoidance**: Automatically inspects Accessibility elements in the Office titlebar to avoid traffic lights, AutoSave, the Quick Access Toolbar, and right-side Search/Share buttons. You can also drag the left/right edges of the tab bar to fine-tune and remember per-app margins.
+- **Full Tab Management**:
+  - Click to switch, middle-click to close, configurable double-click to close or create a new document, and trackpad/wheel horizontal scrolling.
+  - **Drag-to-reorder**, **Pin tabs**, **Custom aliases**, and **Color tags**.
+  - **Unsaved indicator** (orange dot), minimized window listing with one-click restore.
+  - **Save All**, Close Others, Close Tabs to the Right, and Close All Unpinned.
+  - **Workspace Sessions** (save & restore open document sets) and **Recent Documents** history.
+- **Per-App Control**: Independently enable or disable the tab bar for Excel, Word, and PowerPoint from the menu bar or Preferences.
+- **Persistent State**: Tab order, pins, aliases, colors, sessions, and recent files are stored in `~/Library/Application Support/MacDocTabs/persistence.json`.
+
+## Keyboard Shortcuts
+
+| Shortcut | Action |
+| --- | --- |
+| `⌃K` | Quick fuzzy search across open tabs and recent files |
+| `⌘H` | Temporarily hide / restore the tab bar (can be disabled in Preferences) |
+| `⌃Tab` / `⌃⇧Tab` | Switch to next / previous tab |
+| `⌃1` ~ `⌃9` | Jump to tab 1–9 (configurable to `⌃⌥`, `⌘⌥`, or disabled) |
+
+## Requirements
+
+- macOS 13.0 (Ventura) or later
+- Xcode Command Line Tools (`xcode-select --install`, required when building from source)
+
+## Build & Install
 
 ```bash
 git clone https://github.com/cyc-sync/MacDocTabs.git
@@ -34,41 +44,41 @@ bash build.sh --install
 open /Applications/MacDocTabs.app
 ```
 
-仅编译到当前目录（不安装到 `/Applications`）：
+To build locally without installing to `/Applications`:
 
 ```bash
 bash build.sh
 ```
 
-## 首次使用权限说明
+## Accessibility Permission
 
-MacDocTabs 通过 macOS 辅助功能（Accessibility）读取和切换 Office 窗口，首次启动时需要在：
+MacDocTabs uses the macOS Accessibility API to read and switch Office document windows. On first launch, enable `MacDocTabs` in:
 
-**系统设置 → 隐私与安全性 → 辅助功能** 中勾选启用 `MacDocTabs`。
+**System Settings → Privacy & Security → Accessibility**
 
-> **提示**：默认脚本使用临时签名（ad-hoc `codesign --sign -`）。如果你经常自己重新编译，建议在「钥匙串访问」中创建一个名为 `MacDocTabs Dev` 的自签名代码签名证书，`build.sh` 会自动识别并使用它，这样重新编译后无需反复重新授予辅助功能权限。
+> **Tip**: By default, `build.sh` signs the app ad-hoc (`codesign --sign -`). If you rebuild frequently, create a self-signed Code Signing certificate named `MacDocTabs Dev` in Keychain Access—`build.sh` will automatically use it so macOS preserves your Accessibility permission across rebuilds.
 
-## 项目结构
+## Project Structure
 
 ```text
 Sources/
-├── main.swift                      # 应用入口
-├── AppDelegate.swift               # 菜单栏、事件监听、快捷键、布局协调
-├── AXWindowManager.swift           # Accessibility 窗口采集、标题栏检测与切换
-├── TabBarPanel.swift               # 悬浮/嵌入标签栏渲染与交互（拖拽、缩放、菜单）
-├── QuickSearchPanel.swift          # ⌃K 快速搜索面板
-├── SettingsStore.swift             # 偏好设置与持久化存储
-├── SettingsWindowController.swift  # SwiftUI 偏好设置窗口
-└── Models.swift                    # 数据模型与 Office 应用主题色
+├── main.swift                      # App entry point
+├── AppDelegate.swift               # Menu bar, observers, hotkeys, and layout coordination
+├── AXWindowManager.swift           # Accessibility window collection, titlebar detection & switching
+├── TabBarPanel.swift               # Floating/embedded tab bar rendering & interactions
+├── QuickSearchPanel.swift          # ⌃K quick search panel
+├── SettingsStore.swift             # Preferences & JSON persistence
+├── SettingsWindowController.swift  # SwiftUI Preferences window
+└── Models.swift                    # Data models & Office app themes
 Resources/
-└── AppIcon.icns                    # 应用图标
-build.sh                            # 编译、签名与安装脚本
+└── AppIcon.icns                    # Application icon
+build.sh                            # Build, codesign, and install script
 ```
 
-## 开源协议
+## License
 
 [MIT License](LICENSE)
 
-## 免责声明
+## Disclaimer
 
-Microsoft、Excel、Word、PowerPoint 为 Microsoft Corporation 的注册商标。本项目为独立开源工具，与 Microsoft Corporation 及任何第三方商业软件无隶属或授权关系。
+Microsoft, Excel, Word, and PowerPoint are registered trademarks of Microsoft Corporation. This is an independent open-source project and is not affiliated with or endorsed by Microsoft Corporation.
