@@ -1,0 +1,5 @@
+MacDocTabs.app/
+.DS_Store
+*.xcuserstate
+.build/
+DerivedData/
