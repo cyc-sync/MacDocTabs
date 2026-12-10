@@ -6,7 +6,7 @@
 
 A lightweight, native multi-document tab bar for **Microsoft Excel, Word, and PowerPoint** on macOS. It embeds seamlessly into the native titlebar without process injection, forced window resizing, or Electron/WebView overhead.
 
-![MacDocTabs Preview](docs/screenshot-excel.png)
+![MacDocTabs Demo](docs/demo.gif)
 
 ## Features
 

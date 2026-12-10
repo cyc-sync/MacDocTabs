@@ -4,7 +4,7 @@
 
 为 macOS 版 **Microsoft Excel / Word / PowerPoint** 提供原生轻量级多文档标签栏，直接嵌入到原生标题栏空隙中，无需注入进程、不强制移动或缩放窗口。
 
-![MacDocTabs 效果预览](docs/screenshot-excel.png)
+![MacDocTabs 效果演示](docs/demo.gif)
 
 ## 特性
 
