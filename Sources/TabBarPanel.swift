@@ -6,6 +6,7 @@ protocol TabBarPanelDelegate: AnyObject {
     func tabBarDidCloseTabs(_ tabs: [OfficeTabItem])
     func tabBarDidSaveAllTabs()
     func tabBarDidTogglePin(_ tab: OfficeTabItem)
+    func tabBarDidRequestAlias(_ tab: OfficeTabItem)
     func tabBarDidSetAlias(_ tab: OfficeTabItem, alias: String?)
     func tabBarDidSetColor(_ tab: OfficeTabItem, colorHex: String?)
     func tabBarDidReorder(fromKey: String, toKey: String) -> Bool
@@ -33,6 +34,25 @@ private struct HitRegion {
     let kind: Kind
     let tabIndex: Int
     let rect: CGRect
+}
+
+private final class MenuTabRef: NSObject {
+    let stableKey: String
+    let colorHex: String?
+    init(stableKey: String, colorHex: String? = nil) {
+        self.stableKey = stableKey
+        self.colorHex = colorHex
+    }
+}
+
+private final class MenuRecentRef: NSObject {
+    let path: String
+    init(path: String) { self.path = path }
+}
+
+private final class MenuSessionRef: NSObject {
+    let session: TabSession
+    init(session: TabSession) { self.session = session }
 }
 
 final class TabBarPanel: NSPanel {
@@ -143,6 +163,8 @@ final class TabBarPanel: NSPanel {
 }
 
 final class TabBarContentView: NSView, NSViewToolTipOwner {
+    static let cursorStart: CGFloat = 10 + 20 + 6
+
     weak var delegate: TabBarPanelDelegate?
 
     private var theme: OfficeAppTheme = OfficeAppTheme.all["com.microsoft.Excel"]!
@@ -156,6 +178,14 @@ final class TabBarContentView: NSView, NSViewToolTipOwner {
 
     private var hitRegions: [HitRegion] = []
     private var tabRectsCache: [(index: Int, rect: CGRect)] = []
+    private var cachedLayout: (
+        regions: [HitRegion],
+        tabRects: [(index: Int, rect: CGRect)],
+        newBtnRect: CGRect,
+        searchBtnRect: CGRect,
+        dropdownRect: CGRect,
+        badgeRect: CGRect
+    )?
     private var hoverKind: HitRegion.Kind?
     private var hoverIndex: Int = -1
     private var trackingArea: NSTrackingArea?
@@ -168,6 +198,7 @@ final class TabBarContentView: NSView, NSViewToolTipOwner {
 
     private var resizeActive: Bool = false
     private var resizeIsLeft: Bool = false
+    private var resizeDidMove: Bool = false
     private var resizeLastScreenX: CGFloat = 0
 
     private var scrollAccumulator: CGFloat = 0
@@ -207,15 +238,19 @@ final class TabBarContentView: NSView, NSViewToolTipOwner {
         self.maxVisible = maxVisible
         self.currentStyle = style
         self.settings = settings
-        rebuildTooltips()
+        // Synchronously rebuild layout and hitRegions so drag/mouse events never index stale rects against updated tabs
+        let layout = computeLayout()
+        cachedLayout = layout
+        hitRegions = layout.regions
+        tabRectsCache = layout.tabRects
+        rebuildTooltips(tabRects: layout.tabRects)
         needsDisplay = true
     }
 
-    private func rebuildTooltips() {
+    private func rebuildTooltips(tabRects: [(index: Int, rect: CGRect)]) {
         removeAllToolTips()
         guard settings.showFilePathTooltip else { return }
-        let layout = computeLayout()
-        for (idx, rect) in layout.tabRects {
+        for (idx, rect) in tabRects {
             addToolTip(rect, owner: self, userData: UnsafeMutableRawPointer(bitPattern: idx + 1))
         }
     }
@@ -256,7 +291,7 @@ final class TabBarContentView: NSView, NSViewToolTipOwner {
         let h = bounds.height
 
         let badgeRect = CGRect(x: 10, y: floor((h - 18) / 2), width: 20, height: 18)
-        let cursorStart: CGFloat = badgeRect.maxX + 6
+        let cursorStart: CGFloat = Self.cursorStart
         let rightPadding: CGFloat = 10
         let dropdownW: CGFloat = (tabs.count >= 10) ? 34 : 26
         let searchBtnW: CGFloat = 22
@@ -305,7 +340,8 @@ final class TabBarContentView: NSView, NSViewToolTipOwner {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        let layout = computeLayout()
+        let layout = cachedLayout ?? computeLayout()
+        cachedLayout = nil
         hitRegions = layout.regions
         tabRectsCache = layout.tabRects
 
@@ -338,6 +374,7 @@ final class TabBarContentView: NSView, NSViewToolTipOwner {
 
         // Tabs
         for (idx, tabRect) in layout.tabRects {
+            guard idx >= 0 && idx < tabs.count else { continue }
             let tab = tabs[idx]
             let isHoverTab = (hoverKind == .tab && hoverIndex == idx)
             let isHoverClose = (hoverKind == .close && hoverIndex == idx)
@@ -541,6 +578,7 @@ final class TabBarContentView: NSView, NSViewToolTipOwner {
         if hit.kind == .resizeLeft || hit.kind == .resizeRight {
             resizeActive = true
             resizeIsLeft = (hit.kind == .resizeLeft)
+            resizeDidMove = false
             resizeLastScreenX = NSEvent.mouseLocation.x
             dragKey = nil
             needsDisplay = true
@@ -564,6 +602,7 @@ final class TabBarContentView: NSView, NSViewToolTipOwner {
             let dx = curX - resizeLastScreenX
             resizeLastScreenX = curX
             if abs(dx) > 0.2 {
+                resizeDidMove = true
                 delegate?.tabBarDidResizeEdge(isLeft: resizeIsLeft, deltaX: dx, commit: false)
             }
             return
@@ -592,9 +631,13 @@ final class TabBarContentView: NSView, NSViewToolTipOwner {
 
     override func mouseUp(with event: NSEvent) {
         if resizeActive {
+            let shouldCommit = resizeDidMove
             resizeActive = false
+            resizeDidMove = false
             NSCursor.arrow.set()
-            delegate?.tabBarDidResizeEdge(isLeft: resizeIsLeft, deltaX: 0, commit: true)
+            if shouldCommit {
+                delegate?.tabBarDidResizeEdge(isLeft: resizeIsLeft, deltaX: 0, commit: true)
+            }
             needsDisplay = true
             return
         }
@@ -674,7 +717,12 @@ final class TabBarContentView: NSView, NSViewToolTipOwner {
         }
     }
 
-    // MARK: - Native NSMenu
+    // MARK: - Native NSMenu (stableKey payloads avoid TOCTOU index drift)
+
+    private func resolveTab(from sender: NSMenuItem) -> OfficeTabItem? {
+        guard let ref = sender.representedObject as? MenuTabRef else { return nil }
+        return tabs.first(where: { $0.stableKey == ref.stableKey })
+    }
 
     private func appendStyleAndAppItems(to menu: NSMenu) {
         menu.addItem(.separator())
@@ -697,10 +745,10 @@ final class TabBarContentView: NSView, NSViewToolTipOwner {
             emptyItem.isEnabled = false
             recentMenu.addItem(emptyItem)
         } else {
-            for (i, doc) in recentDocs.enumerated() {
+            for doc in recentDocs {
                 let item = NSMenuItem(title: doc.title, action: #selector(onOpenRecent(_:)), keyEquivalent: "")
                 item.target = self
-                item.tag = i
+                item.representedObject = MenuRecentRef(path: doc.path)
                 item.toolTip = doc.path
                 recentMenu.addItem(item)
             }
@@ -716,10 +764,10 @@ final class TabBarContentView: NSView, NSViewToolTipOwner {
         sessionMenu.addItem(saveSessionItem)
         if !sessions.isEmpty {
             sessionMenu.addItem(.separator())
-            for (i, sess) in sessions.enumerated() {
+            for sess in sessions {
                 let item = NSMenuItem(title: "\(sess.name) (\(sess.docs.count))", action: #selector(onRestoreSession(_:)), keyEquivalent: "")
                 item.target = self
-                item.tag = i
+                item.representedObject = MenuSessionRef(session: sess)
                 sessionMenu.addItem(item)
             }
         }
@@ -746,14 +794,14 @@ final class TabBarContentView: NSView, NSViewToolTipOwner {
 
     private func showAllTabsMenu(at point: CGPoint) {
         let menu = NSMenu()
-        for (i, tab) in tabs.enumerated() {
+        for tab in tabs {
             var prefix = ""
             if tab.isPinned { prefix += "[固定] " }
             if tab.isMinimized { prefix += "[最小化] " }
             if tab.isEdited { prefix += "● " }
             let item = NSMenuItem(title: prefix + tab.displayTitle, action: #selector(onSelectMenuTab(_:)), keyEquivalent: "")
             item.target = self
-            item.tag = i
+            item.representedObject = MenuTabRef(stableKey: tab.stableKey)
             item.state = tab.isActive ? .on : .off
             menu.addItem(item)
         }
@@ -763,23 +811,24 @@ final class TabBarContentView: NSView, NSViewToolTipOwner {
 
     private func showContextMenu(for idx: Int, at point: CGPoint) {
         let tab = tabs[idx]
+        let key = tab.stableKey
         let menu = NSMenu()
 
         let pinItem = NSMenuItem(title: tab.isPinned ? "取消固定" : "固定标签", action: #selector(onCtxPin(_:)), keyEquivalent: "")
         pinItem.target = self
-        pinItem.tag = idx
+        pinItem.representedObject = MenuTabRef(stableKey: key)
         menu.addItem(pinItem)
 
         let aliasItem = NSMenuItem(title: "设置显示别名…", action: #selector(onCtxAlias(_:)), keyEquivalent: "")
         aliasItem.target = self
-        aliasItem.tag = idx
+        aliasItem.representedObject = MenuTabRef(stableKey: key)
         menu.addItem(aliasItem)
 
         let colorMenu = NSMenu()
-        for (cIdx, tag) in TabColorTag.allCases.enumerated() {
+        for tag in TabColorTag.allCases {
             let cItem = NSMenuItem(title: tag.displayName, action: #selector(onCtxColor(_:)), keyEquivalent: "")
             cItem.target = self
-            cItem.tag = idx * 100 + cIdx
+            cItem.representedObject = MenuTabRef(stableKey: key, colorHex: tag.rawValue.isEmpty ? nil : tag.rawValue)
             cItem.state = (tab.customColorHex ?? "") == tag.rawValue ? .on : .off
             colorMenu.addItem(cItem)
         }
@@ -791,20 +840,20 @@ final class TabBarContentView: NSView, NSViewToolTipOwner {
 
         let closeItem = NSMenuItem(title: "关闭此标签", action: #selector(onCtxClose(_:)), keyEquivalent: "")
         closeItem.target = self
-        closeItem.tag = idx
+        closeItem.representedObject = MenuTabRef(stableKey: key)
         menu.addItem(closeItem)
 
-        let hasOthers = tabs.enumerated().contains { $0.offset != idx && !$0.element.isPinned }
+        let hasOthers = tabs.contains { $0.stableKey != key && !$0.isPinned }
         let closeOthers = NSMenuItem(title: "关闭其他标签", action: #selector(onCtxCloseOthers(_:)), keyEquivalent: "")
         closeOthers.target = self
-        closeOthers.tag = idx
+        closeOthers.representedObject = MenuTabRef(stableKey: key)
         closeOthers.isEnabled = hasOthers
         menu.addItem(closeOthers)
 
         let hasRight = tabs.enumerated().contains { $0.offset > idx && !$0.element.isPinned }
         let closeRight = NSMenuItem(title: "关闭右侧标签", action: #selector(onCtxCloseRight(_:)), keyEquivalent: "")
         closeRight.target = self
-        closeRight.tag = idx
+        closeRight.representedObject = MenuTabRef(stableKey: key)
         closeRight.isEnabled = hasRight
         menu.addItem(closeRight)
 
@@ -812,18 +861,18 @@ final class TabBarContentView: NSView, NSViewToolTipOwner {
 
         let copyTitle = NSMenuItem(title: "复制文档标题", action: #selector(onCtxCopyTitle(_:)), keyEquivalent: "")
         copyTitle.target = self
-        copyTitle.tag = idx
+        copyTitle.representedObject = MenuTabRef(stableKey: key)
         menu.addItem(copyTitle)
 
         let copyPath = NSMenuItem(title: "复制文件路径", action: #selector(onCtxCopyPath(_:)), keyEquivalent: "")
         copyPath.target = self
-        copyPath.tag = idx
+        copyPath.representedObject = MenuTabRef(stableKey: key)
         copyPath.isEnabled = (tab.documentPath != nil)
         menu.addItem(copyPath)
 
         let revealItem = NSMenuItem(title: "在访达中显示", action: #selector(onCtxReveal(_:)), keyEquivalent: "")
         revealItem.target = self
-        revealItem.tag = idx
+        revealItem.representedObject = MenuTabRef(stableKey: key)
         revealItem.isEnabled = (tab.documentPath != nil)
         menu.addItem(revealItem)
 
@@ -833,55 +882,36 @@ final class TabBarContentView: NSView, NSViewToolTipOwner {
     }
 
     @objc private func onSelectMenuTab(_ sender: NSMenuItem) {
-        let i = sender.tag
-        if i >= 0 && i < tabs.count { delegate?.tabBarDidSelectTab(tabs[i]) }
+        if let tab = resolveTab(from: sender) { delegate?.tabBarDidSelectTab(tab) }
     }
 
     @objc private func onCtxPin(_ sender: NSMenuItem) {
-        let i = sender.tag
-        if i >= 0 && i < tabs.count { delegate?.tabBarDidTogglePin(tabs[i]) }
+        if let tab = resolveTab(from: sender) { delegate?.tabBarDidTogglePin(tab) }
     }
 
     @objc private func onCtxAlias(_ sender: NSMenuItem) {
-        let i = sender.tag
-        guard i >= 0 && i < tabs.count else { return }
-        let tab = tabs[i]
-        let alert = NSAlert()
-        alert.messageText = "设置标签显示别名"
-        alert.informativeText = "仅修改标签栏显示名称，不会重命名原文件。留空可恢复默认标题。"
-        alert.addButton(withTitle: "确定")
-        alert.addButton(withTitle: "取消")
-        let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
-        input.stringValue = (tab.displayTitle != tab.title) ? tab.displayTitle : ""
-        input.placeholderString = tab.title
-        alert.accessoryView = input
-        NSApp.activate(ignoringOtherApps: true)
-        if alert.runModal() == .alertFirstButtonReturn {
-            delegate?.tabBarDidSetAlias(tab, alias: input.stringValue)
-        }
+        if let tab = resolveTab(from: sender) { delegate?.tabBarDidRequestAlias(tab) }
     }
 
     @objc private func onCtxColor(_ sender: NSMenuItem) {
-        let idx = sender.tag / 100
-        let cIdx = sender.tag % 100
-        guard idx >= 0 && idx < tabs.count, cIdx >= 0 && cIdx < TabColorTag.allCases.count else { return }
-        let tag = TabColorTag.allCases[cIdx]
-        delegate?.tabBarDidSetColor(tabs[idx], colorHex: tag.rawValue.isEmpty ? nil : tag.rawValue)
+        guard let ref = sender.representedObject as? MenuTabRef,
+              let tab = tabs.first(where: { $0.stableKey == ref.stableKey }) else { return }
+        delegate?.tabBarDidSetColor(tab, colorHex: ref.colorHex)
     }
 
     @objc private func onCtxClose(_ sender: NSMenuItem) {
-        let i = sender.tag
-        if i >= 0 && i < tabs.count { delegate?.tabBarDidCloseTab(tabs[i]) }
+        if let tab = resolveTab(from: sender) { delegate?.tabBarDidCloseTab(tab) }
     }
 
     @objc private func onCtxCloseOthers(_ sender: NSMenuItem) {
-        let idx = sender.tag
-        let targets = tabs.enumerated().compactMap { ($0.offset != idx && !$0.element.isPinned) ? $0.element : nil }
+        guard let ref = sender.representedObject as? MenuTabRef else { return }
+        let targets = tabs.filter { $0.stableKey != ref.stableKey && !$0.isPinned }
         if !targets.isEmpty { delegate?.tabBarDidCloseTabs(targets) }
     }
 
     @objc private func onCtxCloseRight(_ sender: NSMenuItem) {
-        let idx = sender.tag
+        guard let ref = sender.representedObject as? MenuTabRef,
+              let idx = tabs.firstIndex(where: { $0.stableKey == ref.stableKey }) else { return }
         let targets = tabs.enumerated().compactMap { ($0.offset > idx && !$0.element.isPinned) ? $0.element : nil }
         if !targets.isEmpty { delegate?.tabBarDidCloseTabs(targets) }
     }
@@ -896,32 +926,28 @@ final class TabBarContentView: NSView, NSViewToolTipOwner {
     }
 
     @objc private func onCtxCopyTitle(_ sender: NSMenuItem) {
-        let i = sender.tag
-        if i >= 0 && i < tabs.count {
+        if let tab = resolveTab(from: sender) {
             NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(tabs[i].title, forType: .string)
+            NSPasteboard.general.setString(tab.title, forType: .string)
         }
     }
 
     @objc private func onCtxCopyPath(_ sender: NSMenuItem) {
-        let i = sender.tag
-        if i >= 0 && i < tabs.count, let path = tabs[i].documentPath {
+        if let tab = resolveTab(from: sender), let path = tab.documentPath {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(path, forType: .string)
         }
     }
 
     @objc private func onCtxReveal(_ sender: NSMenuItem) {
-        let i = sender.tag
-        if i >= 0 && i < tabs.count, let path = tabs[i].documentPath {
+        if let tab = resolveTab(from: sender), let path = tab.documentPath {
             NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
         }
     }
 
     @objc private func onOpenRecent(_ sender: NSMenuItem) {
-        let i = sender.tag
-        if i >= 0 && i < recentDocs.count {
-            delegate?.tabBarDidOpenRecent(recentDocs[i].path)
+        if let ref = sender.representedObject as? MenuRecentRef {
+            delegate?.tabBarDidOpenRecent(ref.path)
         }
     }
 
@@ -930,9 +956,8 @@ final class TabBarContentView: NSView, NSViewToolTipOwner {
     }
 
     @objc private func onRestoreSession(_ sender: NSMenuItem) {
-        let i = sender.tag
-        if i >= 0 && i < sessions.count {
-            delegate?.tabBarDidRequestRestoreSession(sessions[i])
+        if let ref = sender.representedObject as? MenuSessionRef {
+            delegate?.tabBarDidRequestRestoreSession(ref.session)
         }
     }
 
