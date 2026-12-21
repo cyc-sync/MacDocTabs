@@ -3,6 +3,7 @@ import SwiftUI
 
 final class SettingsWindowController: NSWindowController {
     private let viewModel = SettingsViewModel()
+    private var changeObserver: NSObjectProtocol?
 
     init() {
         let view = SettingsView(vm: viewModel)
@@ -14,6 +15,21 @@ final class SettingsWindowController: NSWindowController {
         win.center()
         win.isReleasedWhenClosed = false
         super.init(window: win)
+
+        changeObserver = NotificationCenter.default.addObserver(
+            forName: SettingsStore.didChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self = self, self.window?.isVisible == true else { return }
+            self.viewModel.reload()
+        }
+    }
+
+    deinit {
+        if let obs = changeObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
     }
 
     @available(*, unavailable)
@@ -37,7 +53,19 @@ private final class SettingsViewModel: ObservableObject {
     @Published var excelEnabled = true { didSet { if !isReloading { store.setAppEnabled(excelEnabled, bundleID: "com.microsoft.Excel") } } }
     @Published var wordEnabled = true { didSet { if !isReloading { store.setAppEnabled(wordEnabled, bundleID: "com.microsoft.Word") } } }
     @Published var pptEnabled = true { didSet { if !isReloading { store.setAppEnabled(pptEnabled, bundleID: "com.microsoft.Powerpoint") } } }
-    @Published var launchAtLogin = false { didSet { if !isReloading { store.launchAtLogin = launchAtLogin } } }
+    @Published var launchAtLogin = false {
+        didSet {
+            if !isReloading {
+                store.launchAtLogin = launchAtLogin
+                let actual = store.launchAtLogin
+                if actual != launchAtLogin {
+                    isReloading = true
+                    launchAtLogin = actual
+                    isReloading = false
+                }
+            }
+        }
+    }
     @Published var barStyle: BarStyle = .titlebarOverlay { didSet { if !isReloading { store.barStyle = barStyle } } }
     @Published var syncWindowFrame = false { didSet { if !isReloading { store.syncWindowFrame = syncWindowFrame } } }
     @Published var showUnsavedDot = true { didSet { if !isReloading { store.showUnsavedDot = showUnsavedDot } } }
@@ -55,6 +83,7 @@ private final class SettingsViewModel: ObservableObject {
     @Published var sessions: [TabSession] = []
 
     func reload() {
+        guard !isReloading else { return }
         isReloading = true
         defer { isReloading = false }
         isEnabled = store.isEnabled
@@ -128,7 +157,7 @@ private struct SettingsView: View {
                 }
             }
 
-            Text("标签栏直接覆盖在 Office 原生标题栏上方（避开左上角红绿灯），不会强制移动或缩放窗口。")
+            Text("标签栏直接覆盖在 Office 原生标题栏上方（避开左上角红绿灯），开启“同步窗口大小与位置”前不会强制移动或缩放窗口。")
                 .font(.caption)
                 .foregroundColor(.secondary)
         }

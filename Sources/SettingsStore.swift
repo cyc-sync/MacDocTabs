@@ -3,6 +3,7 @@ import ServiceManagement
 
 final class SettingsStore {
     static let shared = SettingsStore()
+    static let didChangeNotification = Notification.Name("MacDocTabs.SettingsStoreDidChange")
 
     private let defaults = UserDefaults.standard
 
@@ -29,9 +30,14 @@ final class SettingsStore {
 
     var onChange: (() -> Void)?
 
+    private func notifyChange() {
+        onChange?()
+        NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
+    }
+
     var isEnabled: Bool {
         get { defaults.object(forKey: Keys.isEnabled) as? Bool ?? true }
-        set { defaults.set(newValue, forKey: Keys.isEnabled); onChange?() }
+        set { defaults.set(newValue, forKey: Keys.isEnabled); notifyChange() }
     }
 
     var barStyle: BarStyle {
@@ -40,32 +46,32 @@ final class SettingsStore {
                   let val = BarStyle(rawValue: raw) else { return .titlebarOverlay }
             return val
         }
-        set { defaults.set(newValue.rawValue, forKey: Keys.barStyle); onChange?() }
+        set { defaults.set(newValue.rawValue, forKey: Keys.barStyle); notifyChange() }
     }
 
     var syncWindowFrame: Bool {
         get { defaults.object(forKey: Keys.syncWindowFrame) as? Bool ?? false }
-        set { defaults.set(newValue, forKey: Keys.syncWindowFrame); onChange?() }
+        set { defaults.set(newValue, forKey: Keys.syncWindowFrame); notifyChange() }
     }
 
     var doubleClickToClose: Bool {
         get { defaults.object(forKey: Keys.doubleClickToClose) as? Bool ?? false }
-        set { defaults.set(newValue, forKey: Keys.doubleClickToClose); onChange?() }
+        set { defaults.set(newValue, forKey: Keys.doubleClickToClose); notifyChange() }
     }
 
     var doubleClickBlankToNew: Bool {
         get { defaults.object(forKey: Keys.doubleClickBlankToNew) as? Bool ?? true }
-        set { defaults.set(newValue, forKey: Keys.doubleClickBlankToNew); onChange?() }
+        set { defaults.set(newValue, forKey: Keys.doubleClickBlankToNew); notifyChange() }
     }
 
     var showUnsavedDot: Bool {
         get { defaults.object(forKey: Keys.showUnsavedDot) as? Bool ?? true }
-        set { defaults.set(newValue, forKey: Keys.showUnsavedDot); onChange?() }
+        set { defaults.set(newValue, forKey: Keys.showUnsavedDot); notifyChange() }
     }
 
     var showFilePathTooltip: Bool {
         get { defaults.object(forKey: Keys.showFilePathTooltip) as? Bool ?? true }
-        set { defaults.set(newValue, forKey: Keys.showFilePathTooltip); onChange?() }
+        set { defaults.set(newValue, forKey: Keys.showFilePathTooltip); notifyChange() }
     }
 
     var tabWidthMode: TabWidthMode {
@@ -74,7 +80,7 @@ final class SettingsStore {
                   let val = TabWidthMode(rawValue: raw) else { return .normal }
             return val
         }
-        set { defaults.set(newValue.rawValue, forKey: Keys.tabWidthMode); onChange?() }
+        set { defaults.set(newValue.rawValue, forKey: Keys.tabWidthMode); notifyChange() }
     }
 
     var tabFontSize: CGFloat {
@@ -82,7 +88,7 @@ final class SettingsStore {
             let v = defaults.double(forKey: Keys.tabFontSize)
             return v >= 10 ? CGFloat(v) : 12.0
         }
-        set { defaults.set(Double(newValue), forKey: Keys.tabFontSize); onChange?() }
+        set { defaults.set(Double(newValue), forKey: Keys.tabFontSize); notifyChange() }
     }
 
     var numberShortcutModifier: ShortcutModifier {
@@ -91,17 +97,17 @@ final class SettingsStore {
                   let val = ShortcutModifier(rawValue: raw) else { return .control }
             return val
         }
-        set { defaults.set(newValue.rawValue, forKey: Keys.numberShortcutModifier); onChange?() }
+        set { defaults.set(newValue.rawValue, forKey: Keys.numberShortcutModifier); notifyChange() }
     }
 
     var enableQuickSearchShortcut: Bool {
         get { defaults.object(forKey: Keys.enableQuickSearchShortcut) as? Bool ?? true }
-        set { defaults.set(newValue, forKey: Keys.enableQuickSearchShortcut); onChange?() }
+        set { defaults.set(newValue, forKey: Keys.enableQuickSearchShortcut); notifyChange() }
     }
 
     var enableHideShortcut: Bool {
         get { defaults.object(forKey: Keys.enableHideShortcut) as? Bool ?? true }
-        set { defaults.set(newValue, forKey: Keys.enableHideShortcut); onChange?() }
+        set { defaults.set(newValue, forKey: Keys.enableHideShortcut); notifyChange() }
     }
 
     func isAppEnabled(bundleID: String) -> Bool {
@@ -117,12 +123,12 @@ final class SettingsStore {
             disabled.append(bundleID)
         }
         defaults.set(disabled, forKey: Keys.disabledBundleIDs)
-        onChange?()
+        notifyChange()
     }
 
     var autoAvoidTitlebarButtons: Bool {
         get { defaults.object(forKey: Keys.autoAvoidTitlebarButtons) as? Bool ?? true }
-        set { defaults.set(newValue, forKey: Keys.autoAvoidTitlebarButtons); onChange?() }
+        set { defaults.set(newValue, forKey: Keys.autoAvoidTitlebarButtons); notifyChange() }
     }
 
     var titlebarLeftInset: CGFloat {
@@ -130,7 +136,7 @@ final class SettingsStore {
             guard defaults.object(forKey: Keys.titlebarLeftInset) != nil else { return 280 }
             return CGFloat(defaults.double(forKey: Keys.titlebarLeftInset))
         }
-        set { defaults.set(Double(newValue), forKey: Keys.titlebarLeftInset); onChange?() }
+        set { defaults.set(Double(newValue), forKey: Keys.titlebarLeftInset); notifyChange() }
     }
 
     var titlebarRightInset: CGFloat {
@@ -138,7 +144,7 @@ final class SettingsStore {
             guard defaults.object(forKey: Keys.titlebarRightInset) != nil else { return 260 }
             return CGFloat(defaults.double(forKey: Keys.titlebarRightInset))
         }
-        set { defaults.set(Double(newValue), forKey: Keys.titlebarRightInset); onChange?() }
+        set { defaults.set(Double(newValue), forKey: Keys.titlebarRightInset); notifyChange() }
     }
 
     func hasCustomLeftInset(for bundleID: String?) -> Bool {
@@ -161,7 +167,7 @@ final class SettingsStore {
         map[bundleID] = Double(max(76, min(700, value)))
         defaults.set(map, forKey: Keys.titlebarLeftInsetsByApp)
         if notify {
-            onChange?()
+            notifyChange()
         }
     }
 
@@ -185,14 +191,14 @@ final class SettingsStore {
         map[bundleID] = Double(max(14, min(700, value)))
         defaults.set(map, forKey: Keys.titlebarRightInsetsByApp)
         if notify {
-            onChange?()
+            notifyChange()
         }
     }
 
     func resetPerAppInsets() {
         defaults.removeObject(forKey: Keys.titlebarLeftInsetsByApp)
         defaults.removeObject(forKey: Keys.titlebarRightInsetsByApp)
-        onChange?()
+        notifyChange()
     }
 
     var launchAtLogin: Bool {
@@ -238,31 +244,44 @@ final class TabPersistenceStore {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
         let dir = appSupport.appendingPathComponent("MacDocTabs", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        } catch {
+            NSLog("MacDocTabs: failed to create app support dir: \(error)")
+        }
         self.fileURL = dir.appendingPathComponent("persistence.json")
         let legacyURL = appSupport.appendingPathComponent("OfficeTabBar/persistence.json")
         if !FileManager.default.fileExists(atPath: self.fileURL.path),
            FileManager.default.fileExists(atPath: legacyURL.path) {
-            try? FileManager.default.copyItem(at: legacyURL, to: self.fileURL)
+            do {
+                try FileManager.default.copyItem(at: legacyURL, to: self.fileURL)
+            } catch {
+                NSLog("MacDocTabs: failed to migrate legacy persistence: \(error)")
+            }
         }
         load()
     }
 
     private func load() {
-        guard let raw = try? Data(contentsOf: fileURL),
-              let decoded = try? JSONDecoder().decode(PersistedData.self, from: raw) else {
+        guard FileManager.default.fileExists(atPath: fileURL.path) else { return }
+        do {
+            let raw = try Data(contentsOf: fileURL)
+            let decoded = try JSONDecoder().decode(PersistedData.self, from: raw)
+            data = decoded
+        } catch {
+            let stamp = Int(Date().timeIntervalSince1970)
+            let backupURL = fileURL.deletingLastPathComponent().appendingPathComponent("persistence.corrupt.\(stamp).json")
+            do {
+                try FileManager.default.copyItem(at: fileURL, to: backupURL)
+                NSLog("MacDocTabs: corrupt persistence.json backed up to %@: \(error)", backupURL.lastPathComponent)
+            } catch {
+                NSLog("MacDocTabs: failed to decode persistence.json and failed to back it up: \(error)")
+            }
             return
         }
-        data = decoded
-        // Clean up any previously persisted non-document start-screen keys
-        let ignoredKeys: Set<String> = [
-            "title:打开新的和最近使用的文件",
-            "title:Start",
-            "title:New from Template",
-            "title:Excel Workbook Gallery",
-            "title:Word Document Gallery",
-            "title:PowerPoint Presentation Gallery"
-        ]
+
+        // Reuse the canonical backstage blocklist so titles stay in sync with AXWindowManager
+        let ignoredKeys = Set(AXWindowManager.ignoredBackstageTitles.map { "title:\($0)" })
         var cleaned = false
         for (bid, keys) in data.tabOrder {
             let filtered = keys.filter { !ignoredKeys.contains($0) }
@@ -286,8 +305,12 @@ final class TabPersistenceStore {
     }
 
     func saveNow() {
-        guard let encoded = try? JSONEncoder().encode(data) else { return }
-        try? encoded.write(to: fileURL, options: .atomic)
+        do {
+            let encoded = try JSONEncoder().encode(data)
+            try encoded.write(to: fileURL, options: .atomic)
+        } catch {
+            NSLog("MacDocTabs: failed to write persistence.json: \(error)")
+        }
     }
 
     // MARK: - Order & Pins
@@ -345,6 +368,10 @@ final class TabPersistenceStore {
             scheduleSave()
         }
         return finalOrder.filter { openSet.contains($0) }
+    }
+
+    func pinnedSet(bundleID: String) -> Set<String> {
+        return Set(data.pinnedKeys[bundleID] ?? [])
     }
 
     func isPinned(bundleID: String, key: String) -> Bool {
