@@ -25,7 +25,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, TabBarPanelDelegate {
     private var isTemporarilyHidden = false
 
     private let barHeight: CGFloat = 28
-    private let trafficLightClearance: CGFloat = 78
 
     private var activeApp: NSRunningApplication?
     private var activeBundleID: String?
@@ -33,6 +32,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, TabBarPanelDelegate {
     private var lastAnchorElement: AXUIElement?
     private var lastAnchorFrame: CGRect?
     private var detectedInsets: (left: CGFloat?, right: CGFloat?) = (nil, nil)
+    private var detectedInsetsCacheKey: String = ""
     private var lastBarWidth: CGFloat = 0
     private var lastSnapshotSignature: String = ""
     private var scrollOffsetByApp: [String: Int] = [:]
@@ -56,6 +56,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, TabBarPanelDelegate {
         panel.tabDelegate = self
         settings.onChange = { [weak self] in
             self?.lastSnapshotSignature = ""
+            self?.detectedInsetsCacheKey = ""
             self?.updateMenuStates()
             self?.refresh(force: true)
         }
@@ -75,6 +76,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, TabBarPanelDelegate {
         persistence.saveNow()
         deactivateOffice()
         trustPollTimer?.invalidate()
+        trustPollTimer = nil
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+        NotificationCenter.default.removeObserver(self)
     }
 
     // MARK: - Status Menu
@@ -232,6 +236,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, TabBarPanelDelegate {
 
     // MARK: - Accessibility Trust
 
+    private func startTrustPolling() {
+        guard trustPollTimer == nil else { return }
+        trustPollTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] t in
+            guard let self = self else { return }
+            if AXIsProcessTrusted() {
+                t.invalidate()
+                self.trustPollTimer = nil
+                self.updateMenuStates()
+                self.syncFrontmostApp()
+            }
+        }
+    }
+
     private func checkAccessibilityAndStart() {
         let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
         let trusted = AXIsProcessTrustedWithOptions(opts)
@@ -240,15 +257,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, TabBarPanelDelegate {
         if trusted {
             syncFrontmostApp()
         } else {
-            trustPollTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] t in
-                guard let self = self else { return }
-                if AXIsProcessTrusted() {
-                    t.invalidate()
-                    self.trustPollTimer = nil
-                    self.updateMenuStates()
-                    self.syncFrontmostApp()
-                }
-            }
+            startTrustPolling()
         }
     }
 
@@ -292,6 +301,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, TabBarPanelDelegate {
     }
 
     @objc private func onScreenChanged(_ note: Notification) {
+        detectedInsetsCacheKey = ""
         refresh(force: true)
     }
 
@@ -317,9 +327,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, TabBarPanelDelegate {
     }
 
     private func activateOffice(app: NSRunningApplication, bundleID: String) {
+        if activeBundleID != bundleID {
+            axManager.cancelSaveAll()
+        }
         activeApp = app
         activeBundleID = bundleID
         lastSnapshotSignature = ""
+        detectedInsetsCacheKey = ""
 
         axManager.attachObserver(pid: app.processIdentifier) { [weak self] in
             self?.scheduleRefresh()
@@ -336,12 +350,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, TabBarPanelDelegate {
     }
 
     private func deactivateOffice() {
+        axManager.cancelSaveAll()
         activeApp = nil
         activeBundleID = nil
         currentTabs = []
         lastAnchorElement = nil
         lastAnchorFrame = nil
         lastSnapshotSignature = ""
+        detectedInsetsCacheKey = ""
         isTitlebarDragging = false
 
         debounceWorkItem?.cancel()
@@ -429,6 +445,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, TabBarPanelDelegate {
             },
             userInfo: refcon
         ) else {
+            NSLog("MacDocTabs: CGEvent.tapCreate failed; global shortcuts disabled.")
             return
         }
 
@@ -445,6 +462,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, TabBarPanelDelegate {
             if let src = hotkeyRunLoopSource {
                 CFRunLoopRemoveSource(CFRunLoopGetMain(), src, .commonModes)
             }
+            CFMachPortInvalidate(tap)
         }
         hotkeyTap = nil
         hotkeyRunLoopSource = nil
@@ -557,37 +575,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, TabBarPanelDelegate {
             return (minLeft, minRight)
         }
         let ratio = availForInsets / totalDesired
-        let left = max(minLeft, floor(desiredLeft * ratio))
-        let right = max(minRight, floor(availForInsets - left))
+        let left = min(w - minRight, max(minLeft, floor(desiredLeft * ratio)))
+        let right = max(minRight, min(w - left, floor(availForInsets - left)))
         return (left, right)
     }
 
     private func computeBarAXFrame(windowFrame wf: CGRect, bundleID: String?) -> CGRect {
         let (leftClearance, rightClearance) = computeClearances(forWidth: wf.width, bundleID: bundleID)
         let barX = wf.origin.x + leftClearance
-        let barW = max(180, wf.width - leftClearance - rightClearance)
+        let availableW = max(0, wf.width - leftClearance - rightClearance)
         let topOffset: CGFloat = (settings.barStyle == .floatingPill) ? 6 : 4
         let barY = wf.origin.y + topOffset
-        return CGRect(x: barX, y: barY, width: barW, height: barHeight)
+        return CGRect(x: barX, y: barY, width: availableW, height: barHeight)
     }
 
     private func syncPanelPositionOnly() {
-        guard settings.isEnabled, panel.isVisible, let anchor = lastAnchorElement,
+        guard settings.isEnabled, panel.isVisible, AXWindowManager.hasAvailableScreens,
+              let anchor = lastAnchorElement,
               let wf = axManager.getFrame(anchor) else { return }
 
         lastAnchorFrame = wf
-        let (leftClearance, rightClearance) = computeClearances(forWidth: wf.width, bundleID: activeBundleID)
-        let targetW = max(180, wf.width - leftClearance - rightClearance)
-        if lastBarWidth > 0 && abs(targetW - lastBarWidth) > 1 {
+        let barAX = computeBarAXFrame(windowFrame: wf, bundleID: activeBundleID)
+        if lastBarWidth > 0 && abs(barAX.width - lastBarWidth) > 1 {
             refresh(force: true)
             return
         }
-        let barAX = computeBarAXFrame(windowFrame: wf, bundleID: activeBundleID)
         panel.updatePositionOnly(cocoaFrame: AXWindowManager.axToCocoa(rect: barAX))
     }
 
     private func refresh(force: Bool) {
-        guard settings.isEnabled, !isTemporarilyHidden, AXIsProcessTrusted(),
+        if !AXIsProcessTrusted() {
+            deactivateOffice()
+            updateMenuStates()
+            startTrustPolling()
+            return
+        }
+        guard AXWindowManager.hasAvailableScreens else {
+            panel.orderOut(nil)
+            return
+        }
+        guard settings.isEnabled, !isTemporarilyHidden,
               let app = activeApp, let bid = activeBundleID,
               settings.isAppEnabled(bundleID: bid),
               let theme = OfficeAppTheme.all[bid], !app.isHidden else {
@@ -611,10 +638,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, TabBarPanelDelegate {
         }
 
         let anchor: AXUIElement
-        if let fw = focusedWin, axManager.isValidOfficeWindow(fw), !anchorTab.isMinimized {
+        let wf: CGRect
+        if let fw = focusedWin,
+           let fwFrame = axManager.validOfficeWindowFrame(fw),
+           !axManager.isMinimized(fw),
+           axManager.getWindowID(fw) == anchorTab.id {
             anchor = fw
+            wf = fwFrame
         } else {
             anchor = anchorTab.element
+            wf = anchorTab.frame
         }
         lastAnchorElement = anchor
 
@@ -624,22 +657,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, TabBarPanelDelegate {
             return
         }
 
-        guard let wf = axManager.getFrame(anchor) else {
-            panel.orderOut(nil)
-            return
-        }
         lastAnchorFrame = wf
+
+        // Cache titlebar safe inset DFS by window ID + size so 2s polling avoids repeated 80-node IPC walks
+        let insetKey = "\(anchorTab.id)|\(Int(wf.width))x\(Int(wf.height))"
         if settings.autoAvoidTitlebarButtons {
-            detectedInsets = axManager.detectTitlebarSafeInsets(for: anchor, windowFrame: wf)
+            if force || detectedInsetsCacheKey != insetKey {
+                detectedInsets = axManager.detectTitlebarSafeInsets(for: anchor, windowFrame: wf)
+                detectedInsetsCacheKey = insetKey
+            }
         } else {
             detectedInsets = (nil, nil)
+            detectedInsetsCacheKey = ""
         }
 
         let barAX = computeBarAXFrame(windowFrame: wf, bundleID: bid)
+        guard barAX.width >= 80 else {
+            panel.orderOut(nil)
+            return
+        }
         lastBarWidth = barAX.width
 
-        // Overflow scroll calculation
-        let cursorStart: CGFloat = 8 + 20 + 6
+        // Overflow scroll calculation (shares cursorStart with TabBarContentView)
+        let cursorStart = TabBarContentView.cursorStart
         let dropdownW: CGFloat = (tabs.count >= 10) ? 34 : 26
         let availW = max(100, barAX.width - cursorStart - 22 - 22 - dropdownW - 8 - 10)
         let minTabW = settings.tabWidthMode.minWidth
@@ -715,8 +755,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, TabBarPanelDelegate {
 
     func tabBarDidSaveAllTabs() {
         guard let app = activeApp else { return }
-        axManager.saveAllWindows(tabs: currentTabs, app: app)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+        axManager.saveAllWindows(tabs: currentTabs, app: app) { [weak self] in
             self?.refresh(force: true)
         }
     }
@@ -725,6 +764,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, TabBarPanelDelegate {
         guard let bid = activeBundleID else { return }
         persistence.togglePin(bundleID: bid, key: tab.stableKey)
         refresh(force: true)
+    }
+
+    func tabBarDidRequestAlias(_ tab: OfficeTabItem) {
+        guard let originBundleID = activeBundleID else { return }
+        let originKey = tab.stableKey
+        let alert = NSAlert()
+        alert.messageText = "设置标签显示别名"
+        alert.informativeText = "仅修改标签栏显示名称，不会重命名原文件。留空可恢复默认标题。"
+        alert.addButton(withTitle: "确定")
+        alert.addButton(withTitle: "取消")
+        let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        input.stringValue = (tab.displayTitle != tab.title) ? tab.displayTitle : ""
+        input.placeholderString = tab.title
+        alert.accessoryView = input
+        NSApp.activate(ignoringOtherApps: true)
+        if alert.runModal() == .alertFirstButtonReturn {
+            persistence.setAlias(bundleID: originBundleID, key: originKey, alias: input.stringValue)
+            refresh(force: true)
+        }
     }
 
     func tabBarDidSetAlias(_ tab: OfficeTabItem, alias: String?) {
