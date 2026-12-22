@@ -144,10 +144,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, TabBarPanelDelegate {
 
     private func updateStatusItemVisibility() {
         let shouldShow: Bool
-        switch settings.menuBarIconMode {
-        case .hidden: shouldShow = false
-        case .whenOfficeRunning: shouldShow = isAnyOfficeAppRunning()
-        case .always: shouldShow = true
+        if !AXIsProcessTrusted() {
+            shouldShow = true
+        } else {
+            switch settings.menuBarIconMode {
+            case .hidden: shouldShow = false
+            case .whenOfficeRunning: shouldShow = isAnyOfficeAppRunning()
+            case .always: shouldShow = true
+            }
         }
 
         if shouldShow {
@@ -277,7 +281,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, TabBarPanelDelegate {
             if AXIsProcessTrusted() {
                 t.invalidate()
                 self.trustPollTimer = nil
-                self.updateMenuStates()
+                self.updateStatusItemVisibility()
                 self.syncFrontmostApp()
             }
         }
@@ -634,7 +638,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, TabBarPanelDelegate {
     private func refresh(force: Bool) {
         if !AXIsProcessTrusted() {
             deactivateOffice()
-            updateMenuStates()
+            updateStatusItemVisibility()
             startTrustPolling()
             return
         }
