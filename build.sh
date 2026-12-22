@@ -15,8 +15,10 @@ if [[ "${1:-}" == "--install" ]]; then
   INSTALL_APP=true
 fi
 
-pkill -x "${APP_NAME}" 2>/dev/null || true
-sleep 0.3
+if [[ "${INSTALL_APP}" == "true" ]]; then
+  pkill -x "${APP_NAME}" 2>/dev/null || true
+  sleep 0.3
+fi
 
 rm -rf "${APP_BUNDLE}"
 mkdir -p "${MACOS_DIR}" "${HELPERS_DIR}" "${RESOURCES_DIR}"
@@ -25,9 +27,10 @@ if [[ -f "${ROOT_DIR}/Resources/AppIcon.icns" ]]; then
   cp "${ROOT_DIR}/Resources/AppIcon.icns" "${RESOURCES_DIR}/AppIcon.icns"
 fi
 
+ARCH="$(uname -m)"
 swiftc -O -swift-version 5 \
+  -target "${ARCH}-apple-macos13.0" \
   -framework Cocoa \
-  -framework SwiftUI \
   -framework ServiceManagement \
   -framework ApplicationServices \
   -framework Carbon \
@@ -42,6 +45,7 @@ swiftc -O -swift-version 5 \
   -o "${MACOS_DIR}/${APP_NAME}"
 
 swiftc -O -swift-version 5 \
+  -target "${ARCH}-apple-macos13.0" \
   -framework Cocoa \
   "${ROOT_DIR}/Sources/OfficeWatcher.swift" \
   -o "${HELPERS_DIR}/${WATCHER_NAME}"
@@ -78,12 +82,17 @@ cat > "${CONTENTS}/Info.plist" << 'PLIST'
 PLIST
 
 SIGN_ID="-"
-if security find-identity -v -p codesigning 2>/dev/null | grep -q "MacDocTabs Dev"; then
+if security find-identity -v -p codesigning 2>/dev/null | grep -Fq '"MacDocTabs Dev"'; then
   SIGN_ID="MacDocTabs Dev"
 fi
 
-codesign --force --sign "${SIGN_ID}" "${HELPERS_DIR}/${WATCHER_NAME}"
-codesign --force --deep --sign "${SIGN_ID}" "${APP_BUNDLE}"
+if [[ "${SIGN_ID}" == "-" ]]; then
+  codesign --force --sign "${SIGN_ID}" "${HELPERS_DIR}/${WATCHER_NAME}"
+  codesign --force --sign "${SIGN_ID}" "${APP_BUNDLE}"
+else
+  codesign --force --options runtime --sign "${SIGN_ID}" "${HELPERS_DIR}/${WATCHER_NAME}"
+  codesign --force --options runtime --sign "${SIGN_ID}" "${APP_BUNDLE}"
+fi
 echo "Built ${APP_BUNDLE} (signed with: ${SIGN_ID})"
 
 if [[ "${INSTALL_APP}" == "true" ]]; then

@@ -3,6 +3,7 @@ import ServiceManagement
 
 final class SettingsStore {
     static let shared = SettingsStore()
+    static let didChangeNotification = Notification.Name("MacDocTabs.SettingsStoreDidChange")
 
     private let defaults = UserDefaults.standard
 
@@ -31,52 +32,66 @@ final class SettingsStore {
 
     var onChange: (() -> Void)?
 
+    private func notifyChange() {
+        onChange?()
+        NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
+    }
+
+    private func bool(_ key: String, default fallback: Bool) -> Bool {
+        defaults.object(forKey: key) as? Bool ?? fallback
+    }
+
+    private func set(_ value: Any, forKey key: String) {
+        defaults.set(value, forKey: key)
+        notifyChange()
+    }
+
+    private func rawEnum<T: RawRepresentable>(_ key: String, default fallback: T) -> T where T.RawValue == String {
+        defaults.string(forKey: key).flatMap(T.init(rawValue:)) ?? fallback
+    }
+
+    private func cgFloat(_ key: String, default fallback: CGFloat) -> CGFloat {
+        defaults.object(forKey: key) != nil ? CGFloat(defaults.double(forKey: key)) : fallback
+    }
+
     var isEnabled: Bool {
-        get { defaults.object(forKey: Keys.isEnabled) as? Bool ?? true }
-        set { defaults.set(newValue, forKey: Keys.isEnabled); onChange?() }
+        get { bool(Keys.isEnabled, default: true) }
+        set { set(newValue, forKey: Keys.isEnabled) }
     }
 
     var barStyle: BarStyle {
-        get {
-            guard let raw = defaults.string(forKey: Keys.barStyle),
-                  let val = BarStyle(rawValue: raw) else { return .titlebarOverlay }
-            return val
-        }
-        set { defaults.set(newValue.rawValue, forKey: Keys.barStyle); onChange?() }
+        get { rawEnum(Keys.barStyle, default: .titlebarOverlay) }
+        set { set(newValue.rawValue, forKey: Keys.barStyle) }
     }
 
     var syncWindowFrame: Bool {
-        get { defaults.object(forKey: Keys.syncWindowFrame) as? Bool ?? false }
-        set { defaults.set(newValue, forKey: Keys.syncWindowFrame); onChange?() }
+        get { bool(Keys.syncWindowFrame, default: false) }
+        set { set(newValue, forKey: Keys.syncWindowFrame) }
     }
 
     var doubleClickToClose: Bool {
-        get { defaults.object(forKey: Keys.doubleClickToClose) as? Bool ?? false }
-        set { defaults.set(newValue, forKey: Keys.doubleClickToClose); onChange?() }
+        get { bool(Keys.doubleClickToClose, default: false) }
+        set { set(newValue, forKey: Keys.doubleClickToClose) }
     }
 
     var doubleClickBlankToNew: Bool {
-        get { defaults.object(forKey: Keys.doubleClickBlankToNew) as? Bool ?? true }
-        set { defaults.set(newValue, forKey: Keys.doubleClickBlankToNew); onChange?() }
+        get { bool(Keys.doubleClickBlankToNew, default: true) }
+        set { set(newValue, forKey: Keys.doubleClickBlankToNew) }
     }
 
     var showUnsavedDot: Bool {
-        get { defaults.object(forKey: Keys.showUnsavedDot) as? Bool ?? true }
-        set { defaults.set(newValue, forKey: Keys.showUnsavedDot); onChange?() }
+        get { bool(Keys.showUnsavedDot, default: true) }
+        set { set(newValue, forKey: Keys.showUnsavedDot) }
     }
 
     var showFilePathTooltip: Bool {
-        get { defaults.object(forKey: Keys.showFilePathTooltip) as? Bool ?? true }
-        set { defaults.set(newValue, forKey: Keys.showFilePathTooltip); onChange?() }
+        get { bool(Keys.showFilePathTooltip, default: true) }
+        set { set(newValue, forKey: Keys.showFilePathTooltip) }
     }
 
     var tabWidthMode: TabWidthMode {
-        get {
-            guard let raw = defaults.string(forKey: Keys.tabWidthMode),
-                  let val = TabWidthMode(rawValue: raw) else { return .normal }
-            return val
-        }
-        set { defaults.set(newValue.rawValue, forKey: Keys.tabWidthMode); onChange?() }
+        get { rawEnum(Keys.tabWidthMode, default: .normal) }
+        set { set(newValue.rawValue, forKey: Keys.tabWidthMode) }
     }
 
     var tabFontSize: CGFloat {
@@ -84,45 +99,51 @@ final class SettingsStore {
             let v = defaults.double(forKey: Keys.tabFontSize)
             return v >= 10 ? CGFloat(v) : 12.0
         }
-        set { defaults.set(Double(newValue), forKey: Keys.tabFontSize); onChange?() }
+        set { set(Double(newValue), forKey: Keys.tabFontSize) }
     }
 
     var numberShortcutModifier: ShortcutModifier {
-        get {
-            guard let raw = defaults.string(forKey: Keys.numberShortcutModifier),
-                  let val = ShortcutModifier(rawValue: raw) else { return .control }
-            return val
-        }
-        set { defaults.set(newValue.rawValue, forKey: Keys.numberShortcutModifier); onChange?() }
+        get { rawEnum(Keys.numberShortcutModifier, default: .control) }
+        set { set(newValue.rawValue, forKey: Keys.numberShortcutModifier) }
     }
 
     var enableQuickSearchShortcut: Bool {
-        get { defaults.object(forKey: Keys.enableQuickSearchShortcut) as? Bool ?? true }
-        set { defaults.set(newValue, forKey: Keys.enableQuickSearchShortcut); onChange?() }
+        get { bool(Keys.enableQuickSearchShortcut, default: true) }
+        set { set(newValue, forKey: Keys.enableQuickSearchShortcut) }
     }
 
     var enableHideShortcut: Bool {
-        get { defaults.object(forKey: Keys.enableHideShortcut) as? Bool ?? true }
-        set { defaults.set(newValue, forKey: Keys.enableHideShortcut); onChange?() }
+        get { bool(Keys.enableHideShortcut, default: true) }
+        set { set(newValue, forKey: Keys.enableHideShortcut) }
     }
 
     var menuBarIconMode: MenuBarIconMode {
-        get {
-            guard let raw = defaults.string(forKey: Keys.menuBarIconMode),
-                  let val = MenuBarIconMode(rawValue: raw) else { return .hidden }
-            return val
-        }
-        set { defaults.set(newValue.rawValue, forKey: Keys.menuBarIconMode); onChange?() }
+        get { rawEnum(Keys.menuBarIconMode, default: .hidden) }
+        set { set(newValue.rawValue, forKey: Keys.menuBarIconMode) }
     }
 
     var autoQuitWhenOfficeExits: Bool {
-        get { defaults.object(forKey: Keys.autoQuitWhenOfficeExits) as? Bool ?? true }
-        set { defaults.set(newValue, forKey: Keys.autoQuitWhenOfficeExits); onChange?() }
+        get { bool(Keys.autoQuitWhenOfficeExits, default: true) }
+        set { set(newValue, forKey: Keys.autoQuitWhenOfficeExits) }
+    }
+
+    var autoAvoidTitlebarButtons: Bool {
+        get { bool(Keys.autoAvoidTitlebarButtons, default: true) }
+        set { set(newValue, forKey: Keys.autoAvoidTitlebarButtons) }
+    }
+
+    var titlebarLeftInset: CGFloat {
+        get { cgFloat(Keys.titlebarLeftInset, default: 280) }
+        set { set(Double(newValue), forKey: Keys.titlebarLeftInset) }
+    }
+
+    var titlebarRightInset: CGFloat {
+        get { cgFloat(Keys.titlebarRightInset, default: 260) }
+        set { set(Double(newValue), forKey: Keys.titlebarRightInset) }
     }
 
     func isAppEnabled(bundleID: String) -> Bool {
-        let disabled = defaults.stringArray(forKey: Keys.disabledBundleIDs) ?? []
-        return !disabled.contains(bundleID)
+        !(defaults.stringArray(forKey: Keys.disabledBundleIDs) ?? []).contains(bundleID)
     }
 
     func setAppEnabled(_ enabled: Bool, bundleID: String) {
@@ -132,83 +153,48 @@ final class SettingsStore {
         } else if !disabled.contains(bundleID) {
             disabled.append(bundleID)
         }
-        defaults.set(disabled, forKey: Keys.disabledBundleIDs)
-        onChange?()
+        set(disabled, forKey: Keys.disabledBundleIDs)
     }
 
-    var autoAvoidTitlebarButtons: Bool {
-        get { defaults.object(forKey: Keys.autoAvoidTitlebarButtons) as? Bool ?? true }
-        set { defaults.set(newValue, forKey: Keys.autoAvoidTitlebarButtons); onChange?() }
+    private func perAppInsetMap(forKey key: String) -> [String: Double] {
+        defaults.dictionary(forKey: key) as? [String: Double] ?? [:]
     }
 
-    var titlebarLeftInset: CGFloat {
-        get {
-            guard defaults.object(forKey: Keys.titlebarLeftInset) != nil else { return 280 }
-            return CGFloat(defaults.double(forKey: Keys.titlebarLeftInset))
-        }
-        set { defaults.set(Double(newValue), forKey: Keys.titlebarLeftInset); onChange?() }
-    }
-
-    var titlebarRightInset: CGFloat {
-        get {
-            guard defaults.object(forKey: Keys.titlebarRightInset) != nil else { return 260 }
-            return CGFloat(defaults.double(forKey: Keys.titlebarRightInset))
-        }
-        set { defaults.set(Double(newValue), forKey: Keys.titlebarRightInset); onChange?() }
+    private func setPerAppInset(_ value: CGFloat, minVal: CGFloat, for bundleID: String, key: String, notify: Bool) {
+        var map = perAppInsetMap(forKey: key)
+        map[bundleID] = Double(max(minVal, min(700, value)))
+        defaults.set(map, forKey: key)
+        if notify { notifyChange() }
     }
 
     func hasCustomLeftInset(for bundleID: String?) -> Bool {
-        guard let bid = bundleID,
-              let map = defaults.dictionary(forKey: Keys.titlebarLeftInsetsByApp) as? [String: Double] else { return false }
-        return map[bid] != nil
+        bundleID.flatMap { perAppInsetMap(forKey: Keys.titlebarLeftInsetsByApp)[$0] } != nil
     }
 
     func leftInset(for bundleID: String?) -> CGFloat {
-        guard let bid = bundleID,
-              let map = defaults.dictionary(forKey: Keys.titlebarLeftInsetsByApp) as? [String: Double],
-              let val = map[bid] else {
-            return titlebarLeftInset
-        }
-        return CGFloat(val)
+        bundleID.flatMap { perAppInsetMap(forKey: Keys.titlebarLeftInsetsByApp)[$0] }.map { CGFloat($0) } ?? titlebarLeftInset
     }
 
     func setLeftInset(_ value: CGFloat, for bundleID: String, notify: Bool = true) {
-        var map = (defaults.dictionary(forKey: Keys.titlebarLeftInsetsByApp) as? [String: Double]) ?? [:]
-        map[bundleID] = Double(max(76, min(700, value)))
-        defaults.set(map, forKey: Keys.titlebarLeftInsetsByApp)
-        if notify {
-            onChange?()
-        }
+        setPerAppInset(value, minVal: 76, for: bundleID, key: Keys.titlebarLeftInsetsByApp, notify: notify)
     }
 
     func hasCustomRightInset(for bundleID: String?) -> Bool {
-        guard let bid = bundleID,
-              let map = defaults.dictionary(forKey: Keys.titlebarRightInsetsByApp) as? [String: Double] else { return false }
-        return map[bid] != nil
+        bundleID.flatMap { perAppInsetMap(forKey: Keys.titlebarRightInsetsByApp)[$0] } != nil
     }
 
     func rightInset(for bundleID: String?) -> CGFloat {
-        guard let bid = bundleID,
-              let map = defaults.dictionary(forKey: Keys.titlebarRightInsetsByApp) as? [String: Double],
-              let val = map[bid] else {
-            return titlebarRightInset
-        }
-        return CGFloat(val)
+        bundleID.flatMap { perAppInsetMap(forKey: Keys.titlebarRightInsetsByApp)[$0] }.map { CGFloat($0) } ?? titlebarRightInset
     }
 
     func setRightInset(_ value: CGFloat, for bundleID: String, notify: Bool = true) {
-        var map = (defaults.dictionary(forKey: Keys.titlebarRightInsetsByApp) as? [String: Double]) ?? [:]
-        map[bundleID] = Double(max(14, min(700, value)))
-        defaults.set(map, forKey: Keys.titlebarRightInsetsByApp)
-        if notify {
-            onChange?()
-        }
+        setPerAppInset(value, minVal: 14, for: bundleID, key: Keys.titlebarRightInsetsByApp, notify: notify)
     }
 
     func resetPerAppInsets() {
         defaults.removeObject(forKey: Keys.titlebarLeftInsetsByApp)
         defaults.removeObject(forKey: Keys.titlebarRightInsetsByApp)
-        onChange?()
+        notifyChange()
     }
 
     private static let watcherLabel = "com.local.MacDocTabs.watcher"
@@ -223,17 +209,11 @@ final class SettingsStore {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
         process.arguments = args
-        let errPipe = Pipe()
         process.standardOutput = FileHandle.nullDevice
-        process.standardError = errPipe
+        process.standardError = FileHandle.nullDevice
         do {
             try process.run()
             process.waitUntilExit()
-            if process.terminationStatus != 0 {
-                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-                let errMsg = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                NSLog("launchctl failed (\(args.joined(separator: " ")), exit=\(process.terminationStatus)): \(errMsg)")
-            }
             return process.terminationStatus
         } catch {
             NSLog("launchctl error (\(args.joined(separator: " "))): \(error)")
@@ -242,17 +222,15 @@ final class SettingsStore {
     }
 
     var launchOnOfficeOpen: Bool {
-        get {
-            FileManager.default.fileExists(atPath: watcherPlistURL.path)
-        }
+        get { FileManager.default.fileExists(atPath: watcherPlistURL.path) }
         set {
             let uid = getuid()
             let domainTarget = "gui/\(uid)/\(Self.watcherLabel)"
             if newValue {
-                let installedPath = "/Applications/MacDocTabs.app/Contents/Helpers/MacDocTabsWatcher"
                 let bundledPath = Bundle.main.bundleURL
                     .appendingPathComponent("Contents/Helpers/MacDocTabsWatcher").path
-                let watcherPath = FileManager.default.fileExists(atPath: installedPath) ? installedPath : bundledPath
+                let fallbackPath = "/Applications/MacDocTabs.app/Contents/Helpers/MacDocTabsWatcher"
+                let watcherPath = FileManager.default.fileExists(atPath: bundledPath) ? bundledPath : fallbackPath
 
                 let launchAgentsDir = watcherPlistURL.deletingLastPathComponent()
                 try? FileManager.default.createDirectory(at: launchAgentsDir, withIntermediateDirectories: true)
@@ -278,9 +256,7 @@ final class SettingsStore {
                 for attempt in 0..<5 {
                     bootStatus = runLaunchctl(["bootstrap", "gui/\(uid)", watcherPlistURL.path])
                     if bootStatus == 0 { break }
-                    if attempt < 4 {
-                        Thread.sleep(forTimeInterval: 0.1)
-                    }
+                    if attempt < 4 { Thread.sleep(forTimeInterval: 0.1) }
                 }
                 if bootStatus != 0 {
                     try? FileManager.default.removeItem(at: watcherPlistURL)
@@ -304,13 +280,13 @@ final class SettingsStore {
             return false
         }
         set {
+            if newValue && launchOnOfficeOpen {
+                launchOnOfficeOpen = false
+            }
             if #available(macOS 13.0, *) {
                 do {
                     if newValue {
                         try SMAppService.mainApp.register()
-                        if launchOnOfficeOpen {
-                            launchOnOfficeOpen = false
-                        }
                     } else {
                         try SMAppService.mainApp.unregister()
                     }
@@ -342,31 +318,41 @@ final class TabPersistenceStore {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
         let dir = appSupport.appendingPathComponent("MacDocTabs", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        } catch {
+            NSLog("MacDocTabs: failed to create app support dir: \(error)")
+        }
         self.fileURL = dir.appendingPathComponent("persistence.json")
         let legacyURL = appSupport.appendingPathComponent("OfficeTabBar/persistence.json")
         if !FileManager.default.fileExists(atPath: self.fileURL.path),
            FileManager.default.fileExists(atPath: legacyURL.path) {
-            try? FileManager.default.copyItem(at: legacyURL, to: self.fileURL)
+            do {
+                try FileManager.default.copyItem(at: legacyURL, to: self.fileURL)
+            } catch {
+                NSLog("MacDocTabs: failed to migrate legacy persistence: \(error)")
+            }
         }
         load()
     }
 
     private func load() {
-        guard let raw = try? Data(contentsOf: fileURL),
-              let decoded = try? JSONDecoder().decode(PersistedData.self, from: raw) else {
+        guard FileManager.default.fileExists(atPath: fileURL.path) else { return }
+        do {
+            data = try JSONDecoder().decode(PersistedData.self, from: Data(contentsOf: fileURL))
+        } catch {
+            let stamp = Int(Date().timeIntervalSince1970)
+            let backupURL = fileURL.deletingLastPathComponent().appendingPathComponent("persistence.corrupt.\(stamp).json")
+            do {
+                try FileManager.default.copyItem(at: fileURL, to: backupURL)
+                NSLog("MacDocTabs: corrupt persistence.json backed up to %@: \(error)", backupURL.lastPathComponent)
+            } catch {
+                NSLog("MacDocTabs: failed to decode persistence.json and failed to back it up: \(error)")
+            }
             return
         }
-        data = decoded
-        // Clean up any previously persisted non-document start-screen keys
-        let ignoredKeys: Set<String> = [
-            "title:打开新的和最近使用的文件",
-            "title:Start",
-            "title:New from Template",
-            "title:Excel Workbook Gallery",
-            "title:Word Document Gallery",
-            "title:PowerPoint Presentation Gallery"
-        ]
+
+        let ignoredKeys = Set(AXWindowManager.ignoredBackstageTitles.map { "title:\($0)" })
         var cleaned = false
         for (bid, keys) in data.tabOrder {
             let filtered = keys.filter { !ignoredKeys.contains($0) }
@@ -375,61 +361,47 @@ final class TabPersistenceStore {
                 cleaned = true
             }
         }
-        if cleaned {
-            scheduleSave()
-        }
+        if cleaned { scheduleSave() }
     }
 
     private func scheduleSave() {
         saveWorkItem?.cancel()
-        let item = DispatchWorkItem { [weak self] in
-            self?.saveNow()
-        }
+        let item = DispatchWorkItem { [weak self] in self?.saveNow() }
         saveWorkItem = item
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: item)
     }
 
     func saveNow() {
-        guard let encoded = try? JSONEncoder().encode(data) else { return }
-        try? encoded.write(to: fileURL, options: .atomic)
+        do {
+            try JSONEncoder().encode(data).write(to: fileURL, options: .atomic)
+        } catch {
+            NSLog("MacDocTabs: failed to write persistence.json: \(error)")
+        }
     }
 
     // MARK: - Order & Pins
 
-    func getOrder(bundleID: String) -> [String] {
-        return data.tabOrder[bundleID] ?? []
-    }
+    func getOrder(bundleID: String) -> [String] { data.tabOrder[bundleID] ?? [] }
 
     func setOrder(bundleID: String, keys: [String]) {
-        if data.tabOrder[bundleID] != keys {
-            data.tabOrder[bundleID] = keys
-            scheduleSave()
-        }
+        guard data.tabOrder[bundleID] != keys else { return }
+        data.tabOrder[bundleID] = keys
+        scheduleSave()
     }
 
-    /// Merges currently open tab keys with previously saved order so closed tabs
-    /// retain their relative position when reopened.
     func mergeOrder(bundleID: String, openKeys: [String]) -> [String] {
         let existing = data.tabOrder[bundleID] ?? []
         let openSet = Set(openKeys)
         var merged: [String] = []
         var seen = Set<String>()
 
-        for k in existing where !seen.contains(k) {
+        for k in existing + openKeys where seen.insert(k).inserted {
             merged.append(k)
-            seen.insert(k)
-        }
-        for k in openKeys where !seen.contains(k) {
-            merged.append(k)
-            seen.insert(k)
         }
 
         let pinnedSet = Set(data.pinnedKeys[bundleID] ?? [])
-        let pinnedMerged = merged.filter { pinnedSet.contains($0) }
-        let unpinnedMerged = merged.filter { !pinnedSet.contains($0) }
-        var finalOrder = pinnedMerged + unpinnedMerged
+        var finalOrder = merged.filter { pinnedSet.contains($0) } + merged.filter { !pinnedSet.contains($0) }
 
-        // Cap closed history to avoid unbounded growth while keeping all open keys
         if finalOrder.count > 200 {
             var kept: [String] = []
             var closedCount = 0
@@ -451,9 +423,8 @@ final class TabPersistenceStore {
         return finalOrder.filter { openSet.contains($0) }
     }
 
-    func isPinned(bundleID: String, key: String) -> Bool {
-        return data.pinnedKeys[bundleID]?.contains(key) ?? false
-    }
+    func pinnedSet(bundleID: String) -> Set<String> { Set(data.pinnedKeys[bundleID] ?? []) }
+    func isPinned(bundleID: String, key: String) -> Bool { data.pinnedKeys[bundleID]?.contains(key) ?? false }
 
     func togglePin(bundleID: String, key: String) {
         var list = data.pinnedKeys[bundleID] ?? []
@@ -468,33 +439,21 @@ final class TabPersistenceStore {
 
     // MARK: - Aliases & Colors
 
-    func getAlias(bundleID: String, key: String) -> String? {
-        return data.aliases[bundleID]?[key]
-    }
+    func getAlias(bundleID: String, key: String) -> String? { data.aliases[bundleID]?[key] }
 
     func setAlias(bundleID: String, key: String, alias: String?) {
         var map = data.aliases[bundleID] ?? [:]
         let trimmed = alias?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if trimmed.isEmpty {
-            map.removeValue(forKey: key)
-        } else {
-            map[key] = trimmed
-        }
+        map[key] = trimmed.isEmpty ? nil : trimmed
         data.aliases[bundleID] = map
         scheduleSave()
     }
 
-    func getColorHex(bundleID: String, key: String) -> String? {
-        return data.colors[bundleID]?[key]
-    }
+    func getColorHex(bundleID: String, key: String) -> String? { data.colors[bundleID]?[key] }
 
     func setColorHex(bundleID: String, key: String, hex: String?) {
         var map = data.colors[bundleID] ?? [:]
-        if let h = hex, !h.isEmpty {
-            map[key] = h
-        } else {
-            map.removeValue(forKey: key)
-        }
+        map[key] = (hex?.isEmpty == false) ? hex : nil
         data.colors[bundleID] = map
         scheduleSave()
     }
@@ -503,23 +462,15 @@ final class TabPersistenceStore {
 
     func recordRecent(bundleID: String, path: String, title: String) {
         var list = data.recentFiles[bundleID] ?? []
-        if let first = list.first, first.path == path && first.title == title {
-            return
-        }
-        if let idx = list.firstIndex(where: { $0.path == path }) {
-            list.remove(at: idx)
-        }
+        if let first = list.first, first.path == path && first.title == title { return }
+        list.removeAll { $0.path == path }
         list.insert(RecentDoc(path: path, title: title, lastOpened: Date()), at: 0)
-        if list.count > 15 {
-            list = Array(list.prefix(15))
-        }
+        if list.count > 15 { list = Array(list.prefix(15)) }
         data.recentFiles[bundleID] = list
         scheduleSave()
     }
 
-    func getRecent(bundleID: String) -> [RecentDoc] {
-        return data.recentFiles[bundleID] ?? []
-    }
+    func getRecent(bundleID: String) -> [RecentDoc] { data.recentFiles[bundleID] ?? [] }
 
     func clearRecent(bundleID: String? = nil) {
         if let bid = bundleID {
@@ -532,9 +483,7 @@ final class TabPersistenceStore {
 
     // MARK: - Sessions
 
-    func getSessions() -> [TabSession] {
-        return data.sessions
-    }
+    func getSessions() -> [TabSession] { data.sessions }
 
     func addSession(_ session: TabSession) {
         data.sessions.insert(session, at: 0)

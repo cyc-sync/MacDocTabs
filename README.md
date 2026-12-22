@@ -4,13 +4,14 @@
 
 **English** | [简体中文](README_CN.md)
 
-A lightweight, native multi-document tab bar for **Microsoft Excel, Word, and PowerPoint** on macOS. It embeds seamlessly into the native titlebar without process injection, forced window resizing, or Electron/WebView overhead.
+A lightweight, native multi-document tab bar for **Microsoft Excel, Word, and PowerPoint** on macOS. It embeds seamlessly into the native titlebar without process injection or Electron/WebView overhead. By default it does not resize or reposition windows (an optional **sync window size and position** toggle is available in Preferences).
 
 ![MacDocTabs Demo](docs/demo.gif)
 
 ## Features
 
-- **Pure Swift + AppKit**: Native performance, zero third-party dependencies, and ~0% idle CPU usage.
+- **Pure Swift + AppKit**: Native performance, zero third-party or SwiftUI dependencies, and low idle CPU usage (UI is currently Simplified Chinese).
+- **On-Demand Office Launch & Auto-Quit**: Lightweight `MacDocTabsWatcher` LaunchAgent launches `MacDocTabs` automatically when Word, Excel, or PowerPoint starts, and exits automatically once all Office apps close.
 - **Smart Titlebar Avoidance**: Automatically inspects Accessibility elements in the Office titlebar to avoid traffic lights, AutoSave, the Quick Access Toolbar, and right-side Search/Share buttons. You can also drag the left/right edges of the tab bar to fine-tune and remember per-app margins.
 - **Full Tab Management**:
   - Click to switch, middle-click to close, configurable double-click to close or create a new document, and trackpad/wheel horizontal scrolling.
@@ -25,7 +26,7 @@ A lightweight, native multi-document tab bar for **Microsoft Excel, Word, and Po
 
 | Shortcut | Action |
 | --- | --- |
-| `⌃K` | Quick fuzzy search across open tabs and recent files |
+| `⌃K` | Quick keyword search across open tabs and recent files (can be disabled in Preferences) |
 | `⌘H` | Temporarily hide / restore the tab bar (can be disabled in Preferences) |
 | `⌃Tab` / `⌃⇧Tab` | Switch to next / previous tab |
 | `⌃1` ~ `⌃9` | Jump to tab 1–9 (configurable to `⌃⌥`, `⌘⌥`, or disabled) |
@@ -44,7 +45,7 @@ bash build.sh --install
 open /Applications/MacDocTabs.app
 ```
 
-To build locally without installing to `/Applications`:
+To build locally without killing a running instance or installing to `/Applications`:
 
 ```bash
 bash build.sh
@@ -62,13 +63,14 @@ MacDocTabs uses the macOS Accessibility API to read and switch Office document w
 
 ```text
 Sources/
-├── main.swift                      # App entry point
+├── main.swift                      # App entry point & --setup-office-watcher CLI
+├── OfficeWatcher.swift             # Lightweight LaunchAgent helper for on-demand launch
 ├── AppDelegate.swift               # Menu bar, observers, hotkeys, and layout coordination
-├── AXWindowManager.swift           # Accessibility window collection, titlebar detection & switching
+├── AXWindowManager.swift           # Batched Accessibility window collection & switching
 ├── TabBarPanel.swift               # Floating/embedded tab bar rendering & interactions
 ├── QuickSearchPanel.swift          # ⌃K quick search panel
 ├── SettingsStore.swift             # Preferences & JSON persistence
-├── SettingsWindowController.swift  # SwiftUI Preferences window
+├── SettingsWindowController.swift  # Pure AppKit Preferences window
 └── Models.swift                    # Data models & Office app themes
 Resources/
 └── AppIcon.icns                    # Application icon
