@@ -22,7 +22,7 @@ final class QuickSearchPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSourc
             contentRect: NSRect(x: 0, y: 0, width: 460, height: 320),
             styleMask: [.titled, .closable, .fullSizeContentView],
             backing: .buffered,
-            defer: false
+            defer: true
         )
         titleVisibility = .hidden
         titlebarAppearsTransparent = true
@@ -82,9 +82,7 @@ final class QuickSearchPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSourc
 
         if let wf = windowFrame {
             let cocoaWF = AXWindowManager.axToCocoa(rect: wf)
-            let x = cocoaWF.midX - frame.width / 2
-            let y = cocoaWF.maxY - frame.height - 60
-            setFrameOrigin(NSPoint(x: x, y: y))
+            setFrameOrigin(NSPoint(x: cocoaWF.midX - frame.width / 2, y: cocoaWF.maxY - frame.height - 60))
         } else {
             center()
         }
@@ -94,11 +92,17 @@ final class QuickSearchPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSourc
         makeFirstResponder(searchField)
     }
 
+    private func dismissAndClear() {
+        orderOut(nil)
+        allTabs.removeAll(keepingCapacity: false)
+        recentDocs.removeAll(keepingCapacity: false)
+        filtered.removeAll(keepingCapacity: false)
+        tableView.reloadData()
+    }
+
     override func resignKey() {
         super.resignKey()
-        if isVisible {
-            orderOut(nil)
-        }
+        if isVisible { dismissAndClear() }
     }
 
     private func applyFilter() {
@@ -127,9 +131,7 @@ final class QuickSearchPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSourc
         }
     }
 
-    func controlTextDidChange(_ obj: Notification) {
-        applyFilter()
-    }
+    func controlTextDidChange(_ obj: Notification) { applyFilter() }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
         if commandSelector == #selector(NSResponder.moveUp(_:)) {
@@ -149,32 +151,26 @@ final class QuickSearchPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSourc
             return true
         }
         if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
-            orderOut(nil)
+            dismissAndClear()
             return true
         }
         return false
     }
 
-    @objc private func onDoubleClick() {
-        confirmSelection()
-    }
+    @objc private func onDoubleClick() { confirmSelection() }
 
     private func confirmSelection() {
         let row = tableView.selectedRow
         guard row >= 0 && row < filtered.count else { return }
         let entry = filtered[row]
-        orderOut(nil)
+        dismissAndClear()
         switch entry {
-        case .openTab(let tab):
-            onSelectTab?(tab)
-        case .recentDoc(let doc):
-            onSelectRecent?(doc.path)
+        case .openTab(let tab): onSelectTab?(tab)
+        case .recentDoc(let doc): onSelectRecent?(doc.path)
         }
     }
 
-    func numberOfRows(in tableView: NSTableView) -> Int {
-        return filtered.count
-    }
+    func numberOfRows(in tableView: NSTableView) -> Int { filtered.count }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         let id = NSUserInterfaceItemIdentifier("SearchCell")

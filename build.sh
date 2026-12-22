@@ -28,7 +28,6 @@ ARCH="$(uname -m)"
 swiftc -O -swift-version 5 \
   -target "${ARCH}-apple-macos13.0" \
   -framework Cocoa \
-  -framework SwiftUI \
   -framework ServiceManagement \
   -framework ApplicationServices \
   -framework Carbon \

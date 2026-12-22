@@ -7,6 +7,20 @@ import ApplicationServices
 func _AXUIElementGetWindow(_ element: AXUIElement, _ outWindow: UnsafeMutablePointer<CGWindowID>) -> AXError
 
 final class AXWindowManager {
+    private static let frameAttrs: CFArray = [kAXPositionAttribute, kAXSizeAttribute] as CFArray
+    private static let titlebarChildAttrs: CFArray = [kAXRoleAttribute, kAXPositionAttribute, kAXSizeAttribute] as CFArray
+    private static let windowBatchAttrs: CFArray = [
+        kAXSubroleAttribute,
+        kAXPositionAttribute,
+        kAXSizeAttribute,
+        kAXTitleAttribute,
+        kAXDocumentAttribute,
+        kAXMinimizedAttribute,
+        "AXFullScreen",
+        "AXDocumentEdited",
+        kAXCloseButtonAttribute,
+    ] as CFArray
+
     private var lastWindowFrames: [String: CGRect] = [:]
     private var sessionKeysByWID: [String: [CGWindowID: String]] = [:]
 
@@ -17,6 +31,7 @@ final class AXWindowManager {
 
     private var isSavingAll = false
     private var saveAllGeneration = 0
+    private var saveNextContinuation: ((Int) -> Void)?
 
     deinit {
         detachObserver()
@@ -24,36 +39,19 @@ final class AXWindowManager {
 
     // MARK: - Coordinate Conversion
 
-    static var hasAvailableScreens: Bool {
-        return !NSScreen.screens.isEmpty
-    }
-
-    static var primaryScreenHeight: CGFloat {
-        return NSScreen.screens.first?.frame.height ?? 0
-    }
+    static var hasAvailableScreens: Bool { !NSScreen.screens.isEmpty }
+    static var primaryScreenHeight: CGFloat { NSScreen.screens.first?.frame.height ?? 0 }
 
     static func axToCocoa(rect: CGRect) -> CGRect {
-        let h = primaryScreenHeight
-        return CGRect(
-            x: rect.origin.x,
-            y: h - rect.origin.y - rect.height,
-            width: rect.width,
-            height: rect.height
-        )
+        CGRect(x: rect.origin.x, y: primaryScreenHeight - rect.origin.y - rect.height, width: rect.width, height: rect.height)
     }
 
     static func cocoaToAX(rect: CGRect) -> CGRect {
-        let h = primaryScreenHeight
-        return CGRect(
-            x: rect.origin.x,
-            y: h - rect.origin.y - rect.height,
-            width: rect.width,
-            height: rect.height
-        )
+        axToCocoa(rect: rect)
     }
 
     static func cocoaPointToAX(_ pt: CGPoint) -> CGPoint {
-        return CGPoint(x: pt.x, y: primaryScreenHeight - pt.y)
+        CGPoint(x: pt.x, y: primaryScreenHeight - pt.y)
     }
 
     static func screenAXVisibleFrame(for axRect: CGRect) -> CGRect {
@@ -66,7 +64,7 @@ final class AXWindowManager {
         return cocoaToAX(rect: visible)
     }
 
-    // MARK: - Safe AX Attribute Helpers
+    // MARK: - Safe & Batched AX Attribute Helpers
 
     private func copyAttribute(_ element: AXUIElement, _ attr: String) -> CFTypeRef? {
         var value: CFTypeRef?
@@ -74,40 +72,55 @@ final class AXWindowManager {
         return err == .success ? value : nil
     }
 
-    private func copyAXElement(_ element: AXUIElement, _ attr: String) -> AXUIElement? {
-        guard let val = copyAttribute(element, attr),
-              CFGetTypeID(val) == AXUIElementGetTypeID() else {
-            return nil
-        }
+    private func copyMultipleAttributes(_ element: AXUIElement, _ attrs: CFArray) -> [AnyObject]? {
+        var values: CFArray?
+        let err = AXUIElementCopyMultipleAttributeValues(element, attrs, AXCopyMultipleAttributeOptions(rawValue: 0), &values)
+        guard err == .success, let arr = values as? [AnyObject] else { return nil }
+        return arr
+    }
+
+    private func axPoint(from val: AnyObject) -> CGPoint? {
+        guard CFGetTypeID(val) == AXValueGetTypeID() else { return nil }
+        var pt = CGPoint.zero
+        return AXValueGetValue(val as! AXValue, .cgPoint, &pt) ? pt : nil
+    }
+
+    private func axSize(from val: AnyObject) -> CGSize? {
+        guard CFGetTypeID(val) == AXValueGetTypeID() else { return nil }
+        var sz = CGSize.zero
+        return AXValueGetValue(val as! AXValue, .cgSize, &sz) ? sz : nil
+    }
+
+    private func axElement(from val: AnyObject) -> AXUIElement? {
+        guard CFGetTypeID(val) == AXUIElementGetTypeID() else { return nil }
         return (val as! AXUIElement)
     }
 
+    private func copyAXElement(_ element: AXUIElement, _ attr: String) -> AXUIElement? {
+        copyAttribute(element, attr).flatMap { axElement(from: $0) }
+    }
+
     private func getString(_ element: AXUIElement, _ attr: String) -> String? {
-        return copyAttribute(element, attr) as? String
+        copyAttribute(element, attr) as? String
     }
 
     private func getBool(_ element: AXUIElement, _ attr: String) -> Bool {
-        if let num = copyAttribute(element, attr) as? NSNumber {
-            return num.boolValue
-        }
-        return false
+        (copyAttribute(element, attr) as? NSNumber)?.boolValue ?? false
     }
 
     func isMinimized(_ element: AXUIElement) -> Bool {
-        return getBool(element, kAXMinimizedAttribute)
+        getBool(element, kAXMinimizedAttribute)
     }
 
     func getFrame(_ element: AXUIElement) -> CGRect? {
+        if let vals = copyMultipleAttributes(element, Self.frameAttrs), vals.count == 2,
+           let pos = axPoint(from: vals[0]), let size = axSize(from: vals[1]) {
+            return CGRect(origin: pos, size: size)
+        }
         guard let posVal = copyAttribute(element, kAXPositionAttribute),
               let sizeVal = copyAttribute(element, kAXSizeAttribute),
-              CFGetTypeID(posVal) == AXValueGetTypeID(),
-              CFGetTypeID(sizeVal) == AXValueGetTypeID() else {
-            return nil
-        }
-        var pos = CGPoint.zero
-        var size = CGSize.zero
-        guard AXValueGetValue(posVal as! AXValue, .cgPoint, &pos),
-              AXValueGetValue(sizeVal as! AXValue, .cgSize, &size) else {
+              let pos = axPoint(from: posVal),
+              let size = axSize(from: sizeVal) else {
             return nil
         }
         return CGRect(origin: pos, size: size)
@@ -121,31 +134,23 @@ final class AXWindowManager {
         return CGWindowID(truncatingIfNeeded: CFHash(element))
     }
 
-    func getDocumentPath(_ element: AXUIElement) -> String? {
-        guard let doc = getString(element, kAXDocumentAttribute), !doc.isEmpty else {
+    private static func parseDocumentPath(_ doc: String?) -> String? {
+        guard let doc = doc, !doc.isEmpty, doc.hasPrefix("file://") else { return nil }
+        if let url = URL(string: doc), url.isFileURL {
+            if let host = url.host, !host.isEmpty, host != "localhost" { return nil }
+            return url.path
+        }
+        var raw = String(doc.dropFirst("file://".count))
+        if raw.hasPrefix("localhost/") {
+            raw = String(raw.dropFirst("localhost".count))
+        } else if !raw.hasPrefix("/") {
             return nil
         }
-        if doc.hasPrefix("file://") {
-            if let url = URL(string: doc), url.isFileURL {
-                if let host = url.host, !host.isEmpty, host != "localhost" {
-                    return nil
-                }
-                return url.path
-            }
-            var raw = String(doc.dropFirst("file://".count))
-            if raw.hasPrefix("localhost/") {
-                raw = String(raw.dropFirst("localhost".count))
-            } else if !raw.hasPrefix("/") {
-                // Non-localhost file:// host with unescaped path; do not silently strip host
-                return nil
-            }
-            // If Office returned unescaped spaces/CJK on macOS 13, avoid blindly decoding literal %2F etc.
-            if raw.contains(" ") {
-                return raw
-            }
-            return raw.removingPercentEncoding ?? raw
-        }
-        return nil
+        return raw.contains(" ") ? raw : (raw.removingPercentEncoding ?? raw)
+    }
+
+    func getDocumentPath(_ element: AXUIElement) -> String? {
+        Self.parseDocumentPath(getString(element, kAXDocumentAttribute))
     }
 
     static func stripEditedSuffix(_ title: String) -> String {
@@ -156,15 +161,11 @@ final class AXWindowManager {
         return title
     }
 
-    func isDocumentEdited(_ element: AXUIElement, title: String) -> Bool {
-        if getBool(element, "AXDocumentEdited") {
+    private func isDocumentEdited(axDocEdited: Bool, closeButton: AXUIElement?, title: String) -> Bool {
+        if axDocEdited || title.hasSuffix(" - Edited") || title.hasSuffix(" — 已编辑") {
             return true
         }
-        if let closeBtn = copyAXElement(element, kAXCloseButtonAttribute),
-           getBool(closeBtn, "AXEdited") {
-            return true
-        }
-        if title.hasSuffix(" - Edited") || title.hasSuffix(" — 已编辑") {
+        if let closeBtn = closeButton, getBool(closeBtn, "AXEdited") {
             return true
         }
         return false
@@ -182,7 +183,7 @@ final class AXWindowManager {
     }
 
     func isValidOfficeWindow(_ element: AXUIElement) -> Bool {
-        return validOfficeWindowFrame(element) != nil
+        validOfficeWindowFrame(element) != nil
     }
 
     static let ignoredBackstageTitles: Set<String> = [
@@ -218,17 +219,11 @@ final class AXWindowManager {
     }
 
     func isPointInTitlebar(_ axPoint: CGPoint, windowFrame: CGRect) -> Bool {
-        let titlebarRect = CGRect(
-            x: windowFrame.origin.x,
-            y: windowFrame.origin.y,
-            width: windowFrame.width,
-            height: 48
-        )
-        return titlebarRect.contains(axPoint)
+        CGRect(x: windowFrame.origin.x, y: windowFrame.origin.y, width: windowFrame.width, height: 48).contains(axPoint)
     }
 
-    /// Inspects AX children in the window's top titlebar band to find left/right
-    /// occupied button edges so the tab bar avoids covering native controls.
+    /// Inspects AX children in the window's top titlebar band using batched attribute IPC
+    /// to find left/right occupied button edges so the tab bar avoids native controls.
     func detectTitlebarSafeInsets(for window: AXUIElement, windowFrame wf: CGRect) -> (left: CGFloat?, right: CGFloat?) {
         let controlRoles: Set<String> = [
             "AXButton", "AXCheckBox", "AXMenuButton", "AXPopUpButton",
@@ -246,16 +241,26 @@ final class AXWindowManager {
             for child in children {
                 visited += 1
                 if visited > 80 { return }
-                let role = getString(child, kAXRoleAttribute) ?? ""
-                guard let f = getFrame(child) else {
-                    if containerRoles.contains(role) {
-                        scan(child, depth: depth + 1)
+
+                let role: String
+                let frame: CGRect?
+                if let vals = copyMultipleAttributes(child, Self.titlebarChildAttrs), vals.count == 3 {
+                    role = vals[0] as? String ?? ""
+                    if let pos = axPoint(from: vals[1]), let sz = axSize(from: vals[2]) {
+                        frame = CGRect(origin: pos, size: sz)
+                    } else {
+                        frame = nil
                     }
+                } else {
+                    role = getString(child, kAXRoleAttribute) ?? ""
+                    frame = getFrame(child)
+                }
+
+                guard let f = frame else {
+                    if containerRoles.contains(role) { scan(child, depth: depth + 1) }
                     continue
                 }
-                if f.minY > wf.origin.y + 52 || f.maxY < wf.origin.y {
-                    continue
-                }
+                if f.minY > wf.origin.y + 52 || f.maxY < wf.origin.y { continue }
                 if controlRoles.contains(role) && f.width > 0 && f.width < wf.width * 0.42 && f.height <= 46 {
                     if f.midX < wf.origin.x + wf.width * 0.45 {
                         leftMaxX = max(leftMaxX ?? f.maxX, f.maxX)
@@ -289,6 +294,18 @@ final class AXWindowManager {
         let focusedWin = copyAXElement(appElement, kAXFocusedWindowAttribute)
         let focusedID: CGWindowID? = focusedWin.map { getWindowID($0) }
 
+        struct PrelimWin {
+            let wid: CGWindowID
+            let element: AXUIElement
+            let title: String
+            let docPath: String?
+            let baseKey: String
+            let frame: CGRect
+            let isMinimized: Bool
+            let isFullScreen: Bool
+            let isEdited: Bool
+        }
+
         struct RawWin {
             let wid: CGWindowID
             let element: AXUIElement
@@ -301,30 +318,66 @@ final class AXWindowManager {
             let isEdited: Bool
         }
 
-        var rawList: [RawWin] = []
         var seenWIDs = Set<CGWindowID>()
-        var usedKeys = Set<String>()
-        var existingSessionKeys = sessionKeysByWID[bundleID] ?? [:]
+        var prelim: [PrelimWin] = []
+        prelim.reserveCapacity(windows.count)
 
-        // First pass: collect valid windows and deduplicate by wid in O(1)
-        var prelim: [(wid: CGWindowID, element: AXUIElement, title: String, docPath: String?, baseKey: String, frame: CGRect)] = []
+        // Single batched IPC per window retrieves subrole, position, size, title, document, minimized, fullscreen, edited, and closeButton
         for win in windows {
-            guard let frame = validOfficeWindowFrame(win) else { continue }
+            let frame: CGRect?
+            let rawTitle: String
+            let docPath: String?
+            let isMin: Bool
+            let isFS: Bool
+            let isEd: Bool
+
+            if let vals = copyMultipleAttributes(win, Self.windowBatchAttrs), vals.count == 9 {
+                if let sub = vals[0] as? String, sub != (kAXStandardWindowSubrole as String) { continue }
+                guard let pos = axPoint(from: vals[1]), let sz = axSize(from: vals[2]),
+                      sz.width >= 200 && sz.height >= 120 else { continue }
+                frame = CGRect(origin: pos, size: sz)
+                rawTitle = (vals[3] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                docPath = Self.parseDocumentPath(vals[4] as? String)
+                isMin = (vals[5] as? NSNumber)?.boolValue ?? false
+                isFS = (vals[6] as? NSNumber)?.boolValue ?? false
+                let axEdited = (vals[7] as? NSNumber)?.boolValue ?? false
+                let title = rawTitle.isEmpty ? "Untitled" : rawTitle
+                if isIgnoredBackstageWindow(title: title, docPath: docPath) { continue }
+                isEd = isDocumentEdited(axDocEdited: axEdited, closeButton: axElement(from: vals[8]), title: title)
+            } else {
+                guard let f = validOfficeWindowFrame(win) else { continue }
+                frame = f
+                rawTitle = getString(win, kAXTitleAttribute)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                docPath = getDocumentPath(win)
+                let title = rawTitle.isEmpty ? "Untitled" : rawTitle
+                if isIgnoredBackstageWindow(title: title, docPath: docPath) { continue }
+                isMin = getBool(win, kAXMinimizedAttribute)
+                isFS = getBool(win, "AXFullScreen")
+                isEd = isDocumentEdited(
+                    axDocEdited: getBool(win, "AXDocumentEdited"),
+                    closeButton: copyAXElement(win, kAXCloseButtonAttribute),
+                    title: title
+                )
+            }
+
+            guard let validFrame = frame else { continue }
             let wid = getWindowID(win)
             if !seenWIDs.insert(wid).inserted { continue }
 
-            let rawTitle = getString(win, kAXTitleAttribute)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let title = rawTitle.isEmpty ? "Untitled" : rawTitle
-            let docPath = getDocumentPath(win)
-            if isIgnoredBackstageWindow(title: title, docPath: docPath) { continue }
-
             let canonicalTitle = Self.stripEditedSuffix(title)
             let baseKey = docPath ?? "title:\(canonicalTitle)"
-            prelim.append((wid, win, title, docPath, baseKey, frame))
+            prelim.append(PrelimWin(
+                wid: wid, element: win, title: title, docPath: docPath,
+                baseKey: baseKey, frame: validFrame,
+                isMinimized: isMin, isFullScreen: isFS, isEdited: isEd
+            ))
         }
 
-        // Preserve existing session keys for live windows so z-order changes or closing the front
-        // duplicate never steals another window's pin/alias/color/order slot.
+        // Preserve existing session keys for live windows so z-order changes or closing a duplicate
+        // never steals another window's pin/alias/color/order slot.
+        var usedKeys = Set<String>()
+        var existingSessionKeys = sessionKeysByWID[bundleID] ?? [:]
         var nextSessionKeys: [CGWindowID: String] = [:]
         for p in prelim {
             if let existing = existingSessionKeys[p.wid],
@@ -336,43 +389,31 @@ final class AXWindowManager {
         }
         existingSessionKeys = nextSessionKeys
 
+        var rawList: [RawWin] = []
+        rawList.reserveCapacity(prelim.count)
         for p in prelim {
             let stableKey: String
             if let kept = existingSessionKeys[p.wid] {
                 stableKey = kept
             } else {
-                var candidate = p.baseKey
-                if usedKeys.contains(candidate) {
-                    candidate = "\(p.baseKey)#\(p.wid)"
-                }
+                let candidate = usedKeys.contains(p.baseKey) ? "\(p.baseKey)#\(p.wid)" : p.baseKey
                 usedKeys.insert(candidate)
                 existingSessionKeys[p.wid] = candidate
                 stableKey = candidate
             }
-
-            let isMin = getBool(p.element, kAXMinimizedAttribute)
-            let isFS = getBool(p.element, "AXFullScreen")
-            let isEd = isDocumentEdited(p.element, title: p.title)
 
             if p.wid == focusedID, let path = p.docPath {
                 persistence.recordRecent(bundleID: bundleID, path: path, title: p.title)
             }
 
             rawList.append(RawWin(
-                wid: p.wid,
-                element: p.element,
-                title: p.title,
-                docPath: p.docPath,
-                stableKey: stableKey,
-                frame: p.frame,
-                isMinimized: isMin,
-                isFullScreen: isFS,
-                isEdited: isEd
+                wid: p.wid, element: p.element, title: p.title, docPath: p.docPath,
+                stableKey: stableKey, frame: p.frame,
+                isMinimized: p.isMinimized, isFullScreen: p.isFullScreen, isEdited: p.isEdited
             ))
         }
         sessionKeysByWID[bundleID] = existingSessionKeys
 
-        // Sync per-window destroy observers
         syncWindowObservers(for: rawList.map { ($0.wid, $0.element) })
 
         let byKey = Dictionary(uniqueKeysWithValues: rawList.map { ($0.stableKey, $0) })
@@ -380,26 +421,25 @@ final class AXWindowManager {
         let pinnedSet = persistence.pinnedSet(bundleID: bundleID)
 
         var items: [OfficeTabItem] = []
+        items.reserveCapacity(sortedOrder.count)
         for k in sortedOrder {
             guard let r = byKey[k] else { continue }
             let isActive = (r.wid == focusedID)
             if isActive && !r.isMinimized {
                 lastWindowFrames[bundleID] = r.frame
             }
-            let alias = persistence.getAlias(bundleID: bundleID, key: k)
-            let colorHex = persistence.getColorHex(bundleID: bundleID, key: k)
             items.append(OfficeTabItem(
                 id: r.wid,
                 stableKey: k,
                 element: r.element,
                 title: r.title,
-                displayTitle: alias ?? r.title,
+                displayTitle: persistence.getAlias(bundleID: bundleID, key: k) ?? r.title,
                 isActive: isActive,
                 isMinimized: r.isMinimized,
                 isFullScreen: r.isFullScreen,
                 isPinned: pinnedSet.contains(k),
                 isEdited: r.isEdited,
-                customColorHex: colorHex,
+                customColorHex: persistence.getColorHex(bundleID: bundleID, key: k),
                 frame: r.frame,
                 documentPath: r.docPath
             ))
@@ -414,8 +454,8 @@ final class AXWindowManager {
         toKey: String,
         persistence: TabPersistenceStore = .shared
     ) -> Bool {
-        guard fromKey != toKey else { return false }
-        guard persistence.isPinned(bundleID: bundleID, key: fromKey) == persistence.isPinned(bundleID: bundleID, key: toKey) else {
+        guard fromKey != toKey,
+              persistence.isPinned(bundleID: bundleID, key: fromKey) == persistence.isPinned(bundleID: bundleID, key: toKey) else {
             return false
         }
         var order = persistence.getOrder(bundleID: bundleID)
@@ -441,10 +481,8 @@ final class AXWindowManager {
         var size = targetFrame.size
         var pos = targetFrame.origin
 
-        if let cur = cur, targetFrame.height < cur.height {
-            if let sizeVal = AXValueCreate(.cgSize, &size) {
-                AXUIElementSetAttributeValue(element, kAXSizeAttribute as CFString, sizeVal)
-            }
+        if let cur = cur, targetFrame.height < cur.height, let sizeVal = AXValueCreate(.cgSize, &size) {
+            AXUIElementSetAttributeValue(element, kAXSizeAttribute as CFString, sizeVal)
         }
         if let posVal = AXValueCreate(.cgPoint, &pos) {
             AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, posVal)
@@ -472,17 +510,14 @@ final class AXWindowManager {
 
         if syncFrame, !item.isMinimized {
             let focusedWin = copyAXElement(appElement, kAXFocusedWindowAttribute)
-            var refFrame: CGRect? = nil
+            let refFrame: CGRect?
             if let fw = focusedWin, let fwFrame = validOfficeWindowFrame(fw), !getBool(fw, kAXMinimizedAttribute) {
                 refFrame = fwFrame
             } else {
                 refFrame = lastWindowFrames[bundleID]
             }
-            if let targetFrame = refFrame {
-                let currentID = focusedWin.map { getWindowID($0) }
-                if currentID != item.id {
-                    setWindowFrameSafe(element: item.element, appElement: appElement, targetFrame: targetFrame)
-                }
+            if let targetFrame = refFrame, focusedWin.map({ getWindowID($0) }) != item.id {
+                setWindowFrameSafe(element: item.element, appElement: appElement, targetFrame: targetFrame)
             }
         }
 
@@ -525,7 +560,6 @@ final class AXWindowManager {
 
     func saveAllWindows(tabs: [OfficeTabItem], app: NSRunningApplication, onComplete: (() -> Void)? = nil) {
         guard !isSavingAll, !app.isTerminated else { return }
-        // Only auto-save windows that already have a file path so we don't trigger Save As sheets mid-loop
         let targets = tabs.filter { !$0.isMinimized && $0.documentPath != nil }
         guard !targets.isEmpty else {
             onComplete?()
@@ -589,13 +623,9 @@ final class AXWindowManager {
             }
         }
 
-        self.saveNextContinuation = { nextIdx in
-            saveNext(index: nextIdx)
-        }
+        self.saveNextContinuation = { nextIdx in saveNext(index: nextIdx) }
         saveNext(index: 0)
     }
-
-    private var saveNextContinuation: ((Int) -> Void)?
 
     private func saveNextStep(index: Int) {
         saveNextContinuation?(index)
@@ -643,9 +673,7 @@ final class AXWindowManager {
         let err = AXObserverCreate(pid, { _, _, _, refcon in
             guard let refcon = refcon else { return }
             let mgr = Unmanaged<AXWindowManager>.fromOpaque(refcon).takeUnretainedValue()
-            DispatchQueue.main.async {
-                mgr.observerCallback?()
-            }
+            DispatchQueue.main.async { mgr.observerCallback?() }
         }, &obs)
 
         guard err == .success, let obs = obs else {
