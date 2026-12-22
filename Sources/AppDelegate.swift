@@ -10,17 +10,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, TabBarPanelDelegate {
     private let settings = SettingsStore.shared
     private let persistence = TabPersistenceStore.shared
 
-    private var statusItem: NSStatusItem!
-    private var statusMenuItem: NSMenuItem!
-    private var enabledMenuItem: NSMenuItem!
-    private var tempHideMenuItem: NSMenuItem!
-    private var excelEnabledItem: NSMenuItem!
-    private var wordEnabledItem: NSMenuItem!
-    private var pptEnabledItem: NSMenuItem!
-    private var overlayStyleMenuItem: NSMenuItem!
-    private var pillStyleMenuItem: NSMenuItem!
-    private var syncFrameMenuItem: NSMenuItem!
-    private var accessibilityMenuItem: NSMenuItem!
+    private var statusItem: NSStatusItem?
+    private var statusMenuItem: NSMenuItem?
+    private var enabledMenuItem: NSMenuItem?
+    private var tempHideMenuItem: NSMenuItem?
+    private var excelEnabledItem: NSMenuItem?
+    private var wordEnabledItem: NSMenuItem?
+    private var pptEnabledItem: NSMenuItem?
+    private var overlayStyleMenuItem: NSMenuItem?
+    private var pillStyleMenuItem: NSMenuItem?
+    private var syncFrameMenuItem: NSMenuItem?
+    private var accessibilityMenuItem: NSMenuItem?
+    private var autoQuitWorkItem: DispatchWorkItem?
 
     private var isTemporarilyHidden = false
     private let barHeight: CGFloat = 28
@@ -52,26 +53,66 @@ final class AppDelegate: NSObject, NSApplicationDelegate, TabBarPanelDelegate {
     ]
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        setupMainMenu()
         panel.tabDelegate = self
         settings.onChange = { [weak self] in
             self?.lastSnapshotSignature = ""
             self?.detectedInsetsCacheKey = ""
-            self?.updateMenuStates()
+            self?.updateStatusItemVisibility()
             self?.refresh(force: true)
         }
 
-        setupStatusMenu()
+        updateStatusItemVisibility()
         setupWorkspaceObservers()
         checkAccessibilityAndStart()
+
+        if settings.menuBarIconMode == .hidden && !isAnyOfficeAppRunning() {
+            tabBarDidRequestOpenSettings()
+        }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        tabBarDidRequestOpenSettings()
+        return true
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        autoQuitWorkItem?.cancel()
+        autoQuitWorkItem = nil
         persistence.saveNow()
         deactivateOffice()
         trustPollTimer?.invalidate()
         trustPollTimer = nil
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         NotificationCenter.default.removeObserver(self)
+    }
+
+    // MARK: - Main Menu (key equivalents for accessory app)
+
+    private func setupMainMenu() {
+        let mainMenu = NSMenu()
+        let appMenuItem = NSMenuItem()
+        mainMenu.addItem(appMenuItem)
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "关于 MacDocTabs", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(.separator())
+        let hideItem = appMenu.addItem(withTitle: "隐藏 MacDocTabs", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        hideItem.keyEquivalentModifierMask = [.command]
+        let hideOthersItem = appMenu.addItem(withTitle: "隐藏其他", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
+        hideOthersItem.keyEquivalentModifierMask = [.command, .option]
+        appMenu.addItem(withTitle: "全部显示", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "退出 MacDocTabs", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenuItem.submenu = appMenu
+
+        let windowMenuItem = NSMenuItem()
+        mainMenu.addItem(windowMenuItem)
+        let windowMenu = NSMenu(title: "窗口")
+        windowMenu.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        windowMenuItem.submenu = windowMenu
+
+        NSApp.mainMenu = mainMenu
+        NSApp.windowsMenu = windowMenu
     }
 
     // MARK: - Status Menu
@@ -94,9 +135,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, TabBarPanelDelegate {
         return item
     }
 
+    private func isAnyOfficeAppRunning() -> Bool {
+        NSWorkspace.shared.runningApplications.contains { app in
+            guard let bid = app.bundleIdentifier else { return false }
+            return OfficeAppTheme.all[bid] != nil && !app.isTerminated
+        }
+    }
+
+    private func updateStatusItemVisibility() {
+        let shouldShow: Bool
+        switch settings.menuBarIconMode {
+        case .hidden: shouldShow = false
+        case .whenOfficeRunning: shouldShow = isAnyOfficeAppRunning()
+        case .always: shouldShow = true
+        }
+
+        if shouldShow {
+            if statusItem == nil {
+                setupStatusMenu()
+            } else {
+                updateMenuStates()
+            }
+        } else if let item = statusItem {
+            NSStatusBar.system.removeStatusItem(item)
+            statusItem = nil
+            statusMenuItem = nil
+            enabledMenuItem = nil
+            tempHideMenuItem = nil
+            excelEnabledItem = nil
+            wordEnabledItem = nil
+            pptEnabledItem = nil
+            overlayStyleMenuItem = nil
+            pillStyleMenuItem = nil
+            syncFrameMenuItem = nil
+            accessibilityMenuItem = nil
+        }
+    }
+
     private func setupStatusMenu() {
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        if let button = statusItem.button {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        statusItem = item
+        if let button = item.button {
             button.toolTip = "MacDocTabs"
             if let img = NSImage(systemSymbolName: "rectangle.topthird.inset.filled", accessibilityDescription: "MacDocTabs") {
                 img.isTemplate = true
@@ -131,25 +210,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, TabBarPanelDelegate {
         menu.addItem(.separator())
 
         accessibilityMenuItem = addStatusItem(to: menu, title: "打开辅助功能设置…", action: #selector(openAccessibilitySettings))
+        _ = addStatusItem(to: menu, title: "隐藏菜单栏图标", action: #selector(hideMenuBarIcon))
         _ = addStatusItem(to: menu, title: "退出 MacDocTabs", action: #selector(quitApp), key: "q")
 
-        statusItem.menu = menu
+        item.menu = menu
         updateMenuStates()
     }
 
     private func updateMenuStates() {
+        guard statusItem != nil else { return }
         let trusted = AXIsProcessTrusted()
-        statusMenuItem.title = trusted ? "MacDocTabs 运行中" : "等待辅助功能权限…"
-        accessibilityMenuItem.isHidden = trusted
-        enabledMenuItem.state = settings.isEnabled ? .on : .off
-        tempHideMenuItem.title = isTemporarilyHidden ? "恢复显示标签栏 (⌘H)" : "暂时隐藏标签栏 (⌘H)"
-        excelEnabledItem.state = settings.isAppEnabled(bundleID: "com.microsoft.Excel") ? .on : .off
-        wordEnabledItem.state = settings.isAppEnabled(bundleID: "com.microsoft.Word") ? .on : .off
-        pptEnabledItem.state = settings.isAppEnabled(bundleID: "com.microsoft.Powerpoint") ? .on : .off
-        syncFrameMenuItem.state = settings.syncWindowFrame ? .on : .off
-        overlayStyleMenuItem.state = (settings.barStyle == .titlebarOverlay) ? .on : .off
-        pillStyleMenuItem.state = (settings.barStyle == .floatingPill) ? .on : .off
+        statusMenuItem?.title = trusted ? "MacDocTabs 运行中" : "等待辅助功能权限…"
+        accessibilityMenuItem?.isHidden = trusted
+        enabledMenuItem?.state = settings.isEnabled ? .on : .off
+        tempHideMenuItem?.title = isTemporarilyHidden ? "恢复显示标签栏 (⌘H)" : "暂时隐藏标签栏 (⌘H)"
+        excelEnabledItem?.state = settings.isAppEnabled(bundleID: "com.microsoft.Excel") ? .on : .off
+        wordEnabledItem?.state = settings.isAppEnabled(bundleID: "com.microsoft.Word") ? .on : .off
+        pptEnabledItem?.state = settings.isAppEnabled(bundleID: "com.microsoft.Powerpoint") ? .on : .off
+        syncFrameMenuItem?.state = settings.syncWindowFrame ? .on : .off
+        overlayStyleMenuItem?.state = (settings.barStyle == .titlebarOverlay) ? .on : .off
+        pillStyleMenuItem?.state = (settings.barStyle == .floatingPill) ? .on : .off
     }
+
+    @objc private func hideMenuBarIcon() { settings.menuBarIconMode = .hidden }
 
     @objc private func toggleEnabled() {
         settings.isEnabled.toggle()
@@ -220,6 +303,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, TabBarPanelDelegate {
         let wsNC = NSWorkspace.shared.notificationCenter
         wsNC.addObserver(self, selector: #selector(onAppActivated(_:)), name: NSWorkspace.didActivateApplicationNotification, object: nil)
         wsNC.addObserver(self, selector: #selector(onAppDeactivated(_:)), name: NSWorkspace.didDeactivateApplicationNotification, object: nil)
+        wsNC.addObserver(self, selector: #selector(onAppLaunched(_:)), name: NSWorkspace.didLaunchApplicationNotification, object: nil)
+        wsNC.addObserver(self, selector: #selector(onAppTerminated(_:)), name: NSWorkspace.didTerminateApplicationNotification, object: nil)
         wsNC.addObserver(self, selector: #selector(onSpaceChanged(_:)), name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
 
         NotificationCenter.default.addObserver(
@@ -243,6 +328,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, TabBarPanelDelegate {
             return
         }
         deactivateOffice()
+    }
+
+    @objc private func onAppLaunched(_ note: Notification) {
+        if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+           let bid = app.bundleIdentifier,
+           OfficeAppTheme.all[bid] != nil {
+            autoQuitWorkItem?.cancel()
+            autoQuitWorkItem = nil
+        }
+        updateStatusItemVisibility()
+    }
+
+    @objc private func onAppTerminated(_ note: Notification) {
+        updateStatusItemVisibility()
+        guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+              let bid = app.bundleIdentifier,
+              OfficeAppTheme.all[bid] != nil,
+              settings.autoQuitWhenOfficeExits else {
+            return
+        }
+
+        autoQuitWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            if !self.isAnyOfficeAppRunning() && !(self.settingsController?.window?.isVisible ?? false) {
+                NSApp.terminate(nil)
+            }
+        }
+        autoQuitWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: item)
     }
 
     @objc private func onSpaceChanged(_ note: Notification) {
@@ -409,7 +524,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, TabBarPanelDelegate {
 
     private func handleHotkeyEvent(_ event: CGEvent) -> Bool {
         guard settings.isEnabled, activeApp != nil,
-              let bid = activeBundleID, settings.isAppEnabled(bundleID: bid) else { return false }
+              let bid = activeBundleID, settings.isAppEnabled(bundleID: bid),
+              NSWorkspace.shared.frontmostApplication?.bundleIdentifier == bid else { return false }
         let flags = event.flags
         let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
 

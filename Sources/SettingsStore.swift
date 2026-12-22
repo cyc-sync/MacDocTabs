@@ -26,6 +26,8 @@ final class SettingsStore {
         static let autoAvoidTitlebarButtons = "autoAvoidTitlebarButtons"
         static let disabledBundleIDs = "disabledBundleIDs"
         static let enableHideShortcut = "enableHideShortcut"
+        static let menuBarIconMode = "menuBarIconMode"
+        static let autoQuitWhenOfficeExits = "autoQuitWhenOfficeExits"
     }
 
     var onChange: (() -> Void)?
@@ -115,6 +117,16 @@ final class SettingsStore {
         set { set(newValue, forKey: Keys.enableHideShortcut) }
     }
 
+    var menuBarIconMode: MenuBarIconMode {
+        get { rawEnum(Keys.menuBarIconMode, default: .hidden) }
+        set { set(newValue.rawValue, forKey: Keys.menuBarIconMode) }
+    }
+
+    var autoQuitWhenOfficeExits: Bool {
+        get { bool(Keys.autoQuitWhenOfficeExits, default: true) }
+        set { set(newValue, forKey: Keys.autoQuitWhenOfficeExits) }
+    }
+
     var autoAvoidTitlebarButtons: Bool {
         get { bool(Keys.autoAvoidTitlebarButtons, default: true) }
         set { set(newValue, forKey: Keys.autoAvoidTitlebarButtons) }
@@ -185,6 +197,69 @@ final class SettingsStore {
         notifyChange()
     }
 
+    private static let watcherLabel = "com.local.MacDocTabs.watcher"
+
+    private var watcherPlistURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/LaunchAgents/\(Self.watcherLabel).plist")
+    }
+
+    private func runLaunchctl(_ args: [String]) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        process.arguments = args
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+            process.waitUntilExit()
+        } catch {
+            NSLog("launchctl error (\(args.joined(separator: " "))): \(error)")
+        }
+    }
+
+    var launchOnOfficeOpen: Bool {
+        get { FileManager.default.fileExists(atPath: watcherPlistURL.path) }
+        set {
+            let uid = getuid()
+            let domainTarget = "gui/\(uid)/\(Self.watcherLabel)"
+            if newValue {
+                if #available(macOS 13.0, *) {
+                    try? SMAppService.mainApp.unregister()
+                }
+                let bundledPath = Bundle.main.bundleURL
+                    .appendingPathComponent("Contents/Helpers/MacDocTabsWatcher").path
+                let fallbackPath = "/Applications/MacDocTabs.app/Contents/Helpers/MacDocTabsWatcher"
+                let watcherPath = FileManager.default.fileExists(atPath: bundledPath) ? bundledPath : fallbackPath
+
+                let launchAgentsDir = watcherPlistURL.deletingLastPathComponent()
+                try? FileManager.default.createDirectory(at: launchAgentsDir, withIntermediateDirectories: true)
+
+                let plist: [String: Any] = [
+                    "Label": Self.watcherLabel,
+                    "ProgramArguments": [watcherPath],
+                    "RunAtLoad": true,
+                    "KeepAlive": true,
+                    "ProcessType": "Background",
+                    "LimitLoadToSessionType": "Aqua"
+                ]
+                do {
+                    let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+                    try data.write(to: watcherPlistURL, options: .atomic)
+                } catch {
+                    NSLog("Failed to write watcher plist: \(error)")
+                    return
+                }
+
+                runLaunchctl(["bootout", domainTarget])
+                runLaunchctl(["bootstrap", "gui/\(uid)", watcherPlistURL.path])
+            } else {
+                runLaunchctl(["bootout", domainTarget])
+                try? FileManager.default.removeItem(at: watcherPlistURL)
+            }
+        }
+    }
+
     var launchAtLogin: Bool {
         get {
             if #available(macOS 13.0, *) {
@@ -193,6 +268,9 @@ final class SettingsStore {
             return false
         }
         set {
+            if newValue && launchOnOfficeOpen {
+                launchOnOfficeOpen = false
+            }
             if #available(macOS 13.0, *) {
                 do {
                     if newValue {

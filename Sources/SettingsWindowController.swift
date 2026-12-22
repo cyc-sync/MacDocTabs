@@ -9,10 +9,10 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTa
 
     var onClose: (() -> Void)?
 
-    private var enabledCheck, excelCheck, wordCheck, pptCheck, launchCheck, syncFrameCheck: NSButton!
+    private var enabledCheck, excelCheck, wordCheck, pptCheck, launchOnOfficeCheck, autoQuitCheck, launchCheck, syncFrameCheck: NSButton!
     private var unsavedDotCheck, tooltipCheck, dblClickCloseCheck, dblClickNewCheck, autoAvoidCheck: NSButton!
     private var quickSearchCheck, hideShortcutCheck: NSButton!
-    private var barStylePopup, widthModePopup, fontSizePopup, shortcutModPopup: NSPopUpButton!
+    private var menuBarModePopup, barStylePopup, widthModePopup, fontSizePopup, shortcutModPopup: NSPopUpButton!
     private var leftInsetLabel, rightInsetLabel: NSTextField!
     private var leftInsetSlider, rightInsetSlider: NSSlider!
 
@@ -22,7 +22,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTa
 
     init() {
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 480, height: 420),
+            contentRect: NSRect(x: 0, y: 0, width: 480, height: 480),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: true
@@ -133,7 +133,10 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTa
         excelCheck = makeCheck("Excel")
         wordCheck = makeCheck("Word")
         pptCheck = makeCheck("PowerPoint")
-        launchCheck = makeCheck("登录时自动启动")
+        launchOnOfficeCheck = makeCheck("随 Word / Excel / PowerPoint 自动启动（后台轻量监听）")
+        autoQuitCheck = makeCheck("所有 Office 退出后自动退出 MacDocTabs")
+        launchCheck = makeCheck("登录时直接启动主程序")
+        menuBarModePopup = makePopup(MenuBarIconMode.allCases.map { $0.displayName })
         syncFrameCheck = makeCheck("切换标签时同步窗口大小与位置")
         barStylePopup = makePopup(BarStyle.allCases.map { $0.displayName })
 
@@ -158,10 +161,12 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTa
         appRow.spacing = 16
 
         let generalTab = makeVStack([
-            enabledCheck, appRow, launchCheck, syncFrameCheck,
+            enabledCheck, appRow, launchOnOfficeCheck, autoQuitCheck, launchCheck,
+            makeRow("菜单栏图标：", control: menuBarModePopup),
+            syncFrameCheck,
             makeRow("标签栏样式：", control: barStylePopup),
             makeCaption("标签栏直接覆盖在 Office 原生标题栏上方（避开左上角红绿灯），开启“同步窗口大小与位置”前不会强制移动或缩放窗口。"),
-        ], spacing: 12)
+        ], spacing: 10)
 
         let resetBtn = NSButton(title: "重置各应用微调", target: self, action: #selector(onResetInsets))
         resetBtn.controlSize = .small
@@ -187,7 +192,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTa
             makeCaption("• ⌃Tab / ⌃⇧Tab：切换下一个 / 上一个标签\n• 鼠标中键点击标签：关闭标签\n• 滚轮 / 触控板左右滑：滚动标签栏"),
         ], spacing: 12)
 
-        let tabView = NSTabView(frame: NSRect(x: 12, y: 12, width: 456, height: 396))
+        let tabView = NSTabView(frame: NSRect(x: 12, y: 12, width: 456, height: 456))
         tabView.autoresizingMask = [.width, .height]
         for (title, view) in [("常规", generalTab), ("外观与交互", appearanceTab), ("快捷键", shortcutsTab), ("会话与记录", buildSessionsTab())] {
             let item = NSTabViewItem()
@@ -196,7 +201,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTa
             tabView.addTabViewItem(item)
         }
 
-        let root = NSView(frame: NSRect(x: 0, y: 0, width: 480, height: 420))
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 480, height: 480))
         root.addSubview(tabView)
         win.contentView = root
     }
@@ -260,7 +265,10 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTa
         excelCheck.state = store.isAppEnabled(bundleID: "com.microsoft.Excel") ? .on : .off
         wordCheck.state = store.isAppEnabled(bundleID: "com.microsoft.Word") ? .on : .off
         pptCheck.state = store.isAppEnabled(bundleID: "com.microsoft.Powerpoint") ? .on : .off
+        launchOnOfficeCheck.state = store.launchOnOfficeOpen ? .on : .off
+        autoQuitCheck.state = store.autoQuitWhenOfficeExits ? .on : .off
         launchCheck.state = store.launchAtLogin ? .on : .off
+        if let idx = MenuBarIconMode.allCases.firstIndex(of: store.menuBarIconMode) { menuBarModePopup.selectItem(at: idx) }
         syncFrameCheck.state = store.syncWindowFrame ? .on : .off
         if let idx = BarStyle.allCases.firstIndex(of: store.barStyle) { barStylePopup.selectItem(at: idx) }
         if let idx = TabWidthMode.allCases.firstIndex(of: store.tabWidthMode) { widthModePopup.selectItem(at: idx) }
@@ -298,9 +306,16 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTa
         case excelCheck: store.setAppEnabled(on, bundleID: "com.microsoft.Excel")
         case wordCheck: store.setAppEnabled(on, bundleID: "com.microsoft.Word")
         case pptCheck: store.setAppEnabled(on, bundleID: "com.microsoft.Powerpoint")
+        case launchOnOfficeCheck:
+            store.launchOnOfficeOpen = on
+            launchOnOfficeCheck.state = store.launchOnOfficeOpen ? .on : .off
+            launchCheck.state = store.launchAtLogin ? .on : .off
+        case autoQuitCheck:
+            store.autoQuitWhenOfficeExits = on
         case launchCheck:
             store.launchAtLogin = on
             launchCheck.state = store.launchAtLogin ? .on : .off
+            launchOnOfficeCheck.state = store.launchOnOfficeOpen ? .on : .off
         case syncFrameCheck: store.syncWindowFrame = on
         case unsavedDotCheck: store.showUnsavedDot = on
         case tooltipCheck: store.showFilePathTooltip = on
@@ -317,6 +332,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTa
         guard !isReloading else { return }
         let idx = sender.indexOfSelectedItem
         switch sender {
+        case menuBarModePopup where idx >= 0 && idx < MenuBarIconMode.allCases.count: store.menuBarIconMode = MenuBarIconMode.allCases[idx]
         case barStylePopup where idx >= 0 && idx < BarStyle.allCases.count: store.barStyle = BarStyle.allCases[idx]
         case widthModePopup where idx >= 0 && idx < TabWidthMode.allCases.count: store.tabWidthMode = TabWidthMode.allCases[idx]
         case fontSizePopup where idx >= 0 && idx < 3: store.tabFontSize = [11, 12, 13][idx]

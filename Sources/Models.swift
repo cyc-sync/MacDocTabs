@@ -13,6 +13,20 @@ enum BarStyle: String, Codable, CaseIterable {
     }
 }
 
+enum MenuBarIconMode: String, Codable, CaseIterable {
+    case hidden = "hidden"
+    case whenOfficeRunning = "whenOfficeRunning"
+    case always = "always"
+
+    var displayName: String {
+        switch self {
+        case .hidden: return "隐藏菜单栏图标"
+        case .whenOfficeRunning: return "仅在运行 Office 时显示"
+        case .always: return "始终显示"
+        }
+    }
+}
+
 enum TabWidthMode: String, Codable, CaseIterable {
     case compact = "compact"
     case normal = "normal"
