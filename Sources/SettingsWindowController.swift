@@ -1,4 +1,5 @@
 import Cocoa
+import ApplicationServices
 import SwiftUI
 
 final class SettingsWindowController: NSWindowController {
@@ -10,7 +11,7 @@ final class SettingsWindowController: NSWindowController {
         let win = NSWindow(contentViewController: hosting)
         win.title = "MacDocTabs 偏好设置"
         win.styleMask = [.titled, .closable]
-        win.setContentSize(NSSize(width: 480, height: 420))
+        win.setContentSize(NSSize(width: 480, height: 470))
         win.center()
         win.isReleasedWhenClosed = false
         super.init(window: win)
@@ -26,6 +27,10 @@ final class SettingsWindowController: NSWindowController {
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
     }
+
+    func refreshAccessibilityStatus() {
+        viewModel.refreshAccessibilityStatus()
+    }
 }
 
 private final class SettingsViewModel: ObservableObject {
@@ -37,7 +42,31 @@ private final class SettingsViewModel: ObservableObject {
     @Published var excelEnabled = true { didSet { if !isReloading { store.setAppEnabled(excelEnabled, bundleID: "com.microsoft.Excel") } } }
     @Published var wordEnabled = true { didSet { if !isReloading { store.setAppEnabled(wordEnabled, bundleID: "com.microsoft.Word") } } }
     @Published var pptEnabled = true { didSet { if !isReloading { store.setAppEnabled(pptEnabled, bundleID: "com.microsoft.Powerpoint") } } }
-    @Published var launchAtLogin = false { didSet { if !isReloading { store.launchAtLogin = launchAtLogin } } }
+    @Published var launchOnOfficeOpen = false {
+        didSet {
+            if !isReloading {
+                store.launchOnOfficeOpen = launchOnOfficeOpen
+                isReloading = true
+                launchOnOfficeOpen = store.launchOnOfficeOpen
+                launchAtLogin = store.launchAtLogin
+                isReloading = false
+            }
+        }
+    }
+    @Published var autoQuitWhenOfficeExits = true { didSet { if !isReloading { store.autoQuitWhenOfficeExits = autoQuitWhenOfficeExits } } }
+    @Published var launchAtLogin = false {
+        didSet {
+            if !isReloading {
+                store.launchAtLogin = launchAtLogin
+                isReloading = true
+                launchAtLogin = store.launchAtLogin
+                launchOnOfficeOpen = store.launchOnOfficeOpen
+                isReloading = false
+            }
+        }
+    }
+    @Published var isAccessibilityTrusted = AXIsProcessTrusted()
+    @Published var menuBarIconMode: MenuBarIconMode = .hidden { didSet { if !isReloading { store.menuBarIconMode = menuBarIconMode } } }
     @Published var barStyle: BarStyle = .titlebarOverlay { didSet { if !isReloading { store.barStyle = barStyle } } }
     @Published var syncWindowFrame = false { didSet { if !isReloading { store.syncWindowFrame = syncWindowFrame } } }
     @Published var showUnsavedDot = true { didSet { if !isReloading { store.showUnsavedDot = showUnsavedDot } } }
@@ -54,14 +83,22 @@ private final class SettingsViewModel: ObservableObject {
     @Published var titlebarRightInset: Double = 260 { didSet { if !isReloading { store.titlebarRightInset = CGFloat(titlebarRightInset) } } }
     @Published var sessions: [TabSession] = []
 
+    func refreshAccessibilityStatus() {
+        isAccessibilityTrusted = AXIsProcessTrusted()
+    }
+
     func reload() {
         isReloading = true
         defer { isReloading = false }
+        isAccessibilityTrusted = AXIsProcessTrusted()
         isEnabled = store.isEnabled
         excelEnabled = store.isAppEnabled(bundleID: "com.microsoft.Excel")
         wordEnabled = store.isAppEnabled(bundleID: "com.microsoft.Word")
         pptEnabled = store.isAppEnabled(bundleID: "com.microsoft.Powerpoint")
+        launchOnOfficeOpen = store.launchOnOfficeOpen
+        autoQuitWhenOfficeExits = store.autoQuitWhenOfficeExits
         launchAtLogin = store.launchAtLogin
+        menuBarIconMode = store.menuBarIconMode
         barStyle = store.barStyle
         syncWindowFrame = store.syncWindowFrame
         showUnsavedDot = store.showUnsavedDot
@@ -108,18 +145,41 @@ private struct SettingsView: View {
                 .tabItem { Label("会话与记录", systemImage: "tray.full") }
         }
         .padding(16)
-        .frame(width: 480, height: 400)
+        .frame(width: 480, height: 450)
     }
 
     private var generalTab: some View {
         Form {
+            if !vm.isAccessibilityTrusted {
+                HStack {
+                    Text("尚未授予辅助功能权限，标签栏暂时无法显示。")
+                        .font(.caption)
+                        .foregroundColor(.orange)
+                    Spacer()
+                    Button("打开辅助功能设置…") {
+                        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+                            NSWorkspace.shared.open(url)
+                        }
+                    }
+                    .controlSize(.small)
+                }
+            }
             Toggle("启用 Office 标签栏", isOn: $vm.isEnabled)
             HStack(spacing: 16) {
                 Toggle("Excel", isOn: $vm.excelEnabled)
                 Toggle("Word", isOn: $vm.wordEnabled)
                 Toggle("PowerPoint", isOn: $vm.pptEnabled)
             }
-            Toggle("登录时自动启动", isOn: $vm.launchAtLogin)
+            Toggle("随 Word / Excel / PowerPoint 自动启动（后台轻量监听）", isOn: $vm.launchOnOfficeOpen)
+            Toggle("所有 Office 退出后自动退出 MacDocTabs", isOn: $vm.autoQuitWhenOfficeExits)
+            Toggle("登录时直接启动主程序", isOn: $vm.launchAtLogin)
+
+            Picker("菜单栏图标", selection: $vm.menuBarIconMode) {
+                ForEach(MenuBarIconMode.allCases, id: \.self) { mode in
+                    Text(mode.displayName).tag(mode)
+                }
+            }
+
             Toggle("切换标签时同步窗口大小与位置", isOn: $vm.syncWindowFrame)
 
             Picker("标签栏样式", selection: $vm.barStyle) {
@@ -131,6 +191,17 @@ private struct SettingsView: View {
             Text("标签栏直接覆盖在 Office 原生标题栏上方（避开左上角红绿灯），不会强制移动或缩放窗口。")
                 .font(.caption)
                 .foregroundColor(.secondary)
+
+            HStack {
+                Text("提示：隐藏菜单栏图标后，可通过标签栏右侧下拉菜单或再次打开 MacDocTabs.app 进入偏好设置。")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                Spacer()
+                Button("退出 MacDocTabs") {
+                    NSApp.terminate(nil)
+                }
+                .controlSize(.small)
+            }
         }
         .padding(12)
     }

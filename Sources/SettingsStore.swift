@@ -25,6 +25,8 @@ final class SettingsStore {
         static let autoAvoidTitlebarButtons = "autoAvoidTitlebarButtons"
         static let disabledBundleIDs = "disabledBundleIDs"
         static let enableHideShortcut = "enableHideShortcut"
+        static let menuBarIconMode = "menuBarIconMode"
+        static let autoQuitWhenOfficeExits = "autoQuitWhenOfficeExits"
     }
 
     var onChange: (() -> Void)?
@@ -102,6 +104,20 @@ final class SettingsStore {
     var enableHideShortcut: Bool {
         get { defaults.object(forKey: Keys.enableHideShortcut) as? Bool ?? true }
         set { defaults.set(newValue, forKey: Keys.enableHideShortcut); onChange?() }
+    }
+
+    var menuBarIconMode: MenuBarIconMode {
+        get {
+            guard let raw = defaults.string(forKey: Keys.menuBarIconMode),
+                  let val = MenuBarIconMode(rawValue: raw) else { return .hidden }
+            return val
+        }
+        set { defaults.set(newValue.rawValue, forKey: Keys.menuBarIconMode); onChange?() }
+    }
+
+    var autoQuitWhenOfficeExits: Bool {
+        get { defaults.object(forKey: Keys.autoQuitWhenOfficeExits) as? Bool ?? true }
+        set { defaults.set(newValue, forKey: Keys.autoQuitWhenOfficeExits); onChange?() }
     }
 
     func isAppEnabled(bundleID: String) -> Bool {
@@ -195,6 +211,91 @@ final class SettingsStore {
         onChange?()
     }
 
+    private static let watcherLabel = "com.local.MacDocTabs.watcher"
+
+    private var watcherPlistURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/LaunchAgents/\(Self.watcherLabel).plist")
+    }
+
+    @discardableResult
+    private func runLaunchctl(_ args: [String]) -> Int32 {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        process.arguments = args
+        let errPipe = Pipe()
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = errPipe
+        do {
+            try process.run()
+            process.waitUntilExit()
+            if process.terminationStatus != 0 {
+                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                let errMsg = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                NSLog("launchctl failed (\(args.joined(separator: " ")), exit=\(process.terminationStatus)): \(errMsg)")
+            }
+            return process.terminationStatus
+        } catch {
+            NSLog("launchctl error (\(args.joined(separator: " "))): \(error)")
+            return -1
+        }
+    }
+
+    var launchOnOfficeOpen: Bool {
+        get {
+            FileManager.default.fileExists(atPath: watcherPlistURL.path)
+        }
+        set {
+            let uid = getuid()
+            let domainTarget = "gui/\(uid)/\(Self.watcherLabel)"
+            if newValue {
+                let installedPath = "/Applications/MacDocTabs.app/Contents/Helpers/MacDocTabsWatcher"
+                let bundledPath = Bundle.main.bundleURL
+                    .appendingPathComponent("Contents/Helpers/MacDocTabsWatcher").path
+                let watcherPath = FileManager.default.fileExists(atPath: installedPath) ? installedPath : bundledPath
+
+                let launchAgentsDir = watcherPlistURL.deletingLastPathComponent()
+                try? FileManager.default.createDirectory(at: launchAgentsDir, withIntermediateDirectories: true)
+
+                let plist: [String: Any] = [
+                    "Label": Self.watcherLabel,
+                    "ProgramArguments": [watcherPath],
+                    "RunAtLoad": true,
+                    "KeepAlive": true,
+                    "ProcessType": "Background",
+                    "LimitLoadToSessionType": "Aqua"
+                ]
+                do {
+                    let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+                    try data.write(to: watcherPlistURL, options: .atomic)
+                } catch {
+                    NSLog("Failed to write watcher plist: \(error)")
+                    return
+                }
+
+                runLaunchctl(["bootout", domainTarget])
+                var bootStatus: Int32 = -1
+                for attempt in 0..<5 {
+                    bootStatus = runLaunchctl(["bootstrap", "gui/\(uid)", watcherPlistURL.path])
+                    if bootStatus == 0 { break }
+                    if attempt < 4 {
+                        Thread.sleep(forTimeInterval: 0.1)
+                    }
+                }
+                if bootStatus != 0 {
+                    try? FileManager.default.removeItem(at: watcherPlistURL)
+                    return
+                }
+                if #available(macOS 13.0, *) {
+                    try? SMAppService.mainApp.unregister()
+                }
+            } else {
+                runLaunchctl(["bootout", domainTarget])
+                try? FileManager.default.removeItem(at: watcherPlistURL)
+            }
+        }
+    }
+
     var launchAtLogin: Bool {
         get {
             if #available(macOS 13.0, *) {
@@ -207,6 +308,9 @@ final class SettingsStore {
                 do {
                     if newValue {
                         try SMAppService.mainApp.register()
+                        if launchOnOfficeOpen {
+                            launchOnOfficeOpen = false
+                        }
                     } else {
                         try SMAppService.mainApp.unregister()
                     }

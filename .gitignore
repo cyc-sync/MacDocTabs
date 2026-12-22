@@ -3,3 +3,4 @@ MacDocTabs.app/
 *.xcuserstate
 .build/
 DerivedData/
+.workbuddy-ai/
