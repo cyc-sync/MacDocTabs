@@ -34,7 +34,10 @@ swiftc -O -swift-version 5 \
   -framework ServiceManagement \
   -framework ApplicationServices \
   -framework Carbon \
+  "${ROOT_DIR}/Sources/OfficeShortcuts.swift" \
+  "${ROOT_DIR}/Sources/TabFeatures.swift" \
   "${ROOT_DIR}/Sources/Models.swift" \
+  "${ROOT_DIR}/Sources/BatchOperation.swift" \
   "${ROOT_DIR}/Sources/SettingsStore.swift" \
   "${ROOT_DIR}/Sources/AXWindowManager.swift" \
   "${ROOT_DIR}/Sources/TabBarPanel.swift" \
@@ -70,9 +73,9 @@ cat > "${CONTENTS}/Info.plist" << 'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.0</string>
+    <string>2.4</string>
     <key>CFBundleVersion</key>
-    <string>2</string>
+    <string>7</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>LSUIElement</key>

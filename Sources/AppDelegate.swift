@@ -4,6 +4,7 @@ import Carbon
 
 final class AppDelegate: NSObject, NSApplicationDelegate, TabBarPanelDelegate {
     private let axManager = AXWindowManager()
+    private lazy var searchReader = AXWindowManager()
     private let panel = TabBarPanel()
     private var quickSearch: QuickSearchPanel?
     private var settingsController: SettingsWindowController?
@@ -28,6 +29,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, TabBarPanelDelegate {
 
     private var activeApp: NSRunningApplication?
     private var activeBundleID: String?
+    private var histories: [String: TabHistory] = [:]
+    private var reopening = Set<String>()
     private var currentTabs: [OfficeTabItem] = []
     private var lastAnchorElement: AXUIElement?
     private var lastAnchorFrame: CGRect?
@@ -40,26 +43,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, TabBarPanelDelegate {
 
     private var isTitlebarDragging = false
     private var dragMonitor: Any?
+    private var batch: BatchOperation?
+    private var scanGeneration = 0
+    private var cachedScan: AXWindowManager.Scan?
+    private var scanning = false
+    private var pendingScan = false
+    private var pollDelay: TimeInterval = 2
+    private var visibleCount = 1
+    private var readingFrame = false
+    private var pendingFrame = false
     private var fallbackTimer: Timer?
     private var trustPollTimer: Timer?
     private var debounceWorkItem: DispatchWorkItem?
-    private var hotkeyTap: CFMachPort?
-    private var hotkeyRunLoopSource: CFRunLoopSource?
-
-    private let numberKeyCodes: [Int64] = [
-        Int64(kVK_ANSI_1), Int64(kVK_ANSI_2), Int64(kVK_ANSI_3),
-        Int64(kVK_ANSI_4), Int64(kVK_ANSI_5), Int64(kVK_ANSI_6),
-        Int64(kVK_ANSI_7), Int64(kVK_ANSI_8), Int64(kVK_ANSI_9),
-    ]
+    private lazy var shortcuts = OfficeShortcuts()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         setupMainMenu()
+        shortcuts.onPress = { [weak self] action in self?.handleShortcut(action) }
         panel.tabDelegate = self
         settings.onChange = { [weak self] in
-            self?.lastSnapshotSignature = ""
-            self?.detectedInsetsCacheKey = ""
-            self?.updateStatusItemVisibility()
-            self?.refresh(force: true)
+            guard let self = self else { return }
+            self.lastSnapshotSignature = ""
+            self.lastActiveKeyByApp.removeAll()
+            self.detectedInsetsCacheKey = ""
+            if self.settings.hideModifier == .disabled { self.isTemporarilyHidden = false }
+            self.updateStatusItemVisibility()
+            if !self.settings.isEnabled || self.activeBundleID.map({ !self.settings.isAppEnabled(bundleID: $0) }) == true {
+                self.deactivateOffice()
+            } else if self.activeApp == nil {
+                self.syncFrontmostApp()
+            } else {
+                self.scanGeneration += 1
+                self.refresh(force: true)
+            }
         }
 
         updateStatusItemVisibility()
@@ -194,7 +210,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, TabBarPanelDelegate {
         menu.addItem(.separator())
 
         enabledMenuItem = addStatusItem(to: menu, title: "启用标签栏", action: #selector(toggleEnabled))
-        tempHideMenuItem = addStatusItem(to: menu, title: "暂时隐藏标签栏 (⌘H)", action: #selector(toggleTempHide))
+        tempHideMenuItem = addStatusItem(to: menu, title: "暂时隐藏标签栏", action: #selector(toggleTempHide))
 
         let perAppMenu = NSMenu()
         excelEnabledItem = addStatusItem(to: perAppMenu, title: "Microsoft Excel", action: #selector(togglePerApp(_:)), represented: "com.microsoft.Excel")
@@ -227,7 +243,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, TabBarPanelDelegate {
         statusMenuItem?.title = trusted ? "MacDocTabs 运行中" : "等待辅助功能权限…"
         accessibilityMenuItem?.isHidden = trusted
         enabledMenuItem?.state = settings.isEnabled ? .on : .off
-        tempHideMenuItem?.title = isTemporarilyHidden ? "恢复显示标签栏 (⌘H)" : "暂时隐藏标签栏 (⌘H)"
+        let hint = settings.hideModifier == .disabled ? "" : " (" + settings.hideModifier.rawValue + "H)"
+        tempHideMenuItem?.title = (isTemporarilyHidden ? "恢复显示标签栏" : "暂时隐藏标签栏") + hint
         excelEnabledItem?.state = settings.isAppEnabled(bundleID: "com.microsoft.Excel") ? .on : .off
         wordEnabledItem?.state = settings.isAppEnabled(bundleID: "com.microsoft.Word") ? .on : .off
         pptEnabledItem?.state = settings.isAppEnabled(bundleID: "com.microsoft.Powerpoint") ? .on : .off
@@ -240,14 +257,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, TabBarPanelDelegate {
 
     @objc private func toggleEnabled() {
         settings.isEnabled.toggle()
-        if !settings.isEnabled { panel.orderOut(nil) }
+        if !settings.isEnabled { hidePanel() }
     }
 
     @objc private func toggleTempHide() {
         isTemporarilyHidden.toggle()
         updateMenuStates()
         if isTemporarilyHidden {
-            panel.orderOut(nil)
+            scanGeneration += 1
+            hidePanel()
         } else {
             refresh(force: true)
         }
@@ -348,10 +366,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, TabBarPanelDelegate {
         updateStatusItemVisibility()
         guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
               let bid = app.bundleIdentifier,
-              OfficeAppTheme.all[bid] != nil,
-              settings.autoQuitWhenOfficeExits else {
-            return
-        }
+              OfficeAppTheme.all[bid] != nil else { return }
+        if activeApp?.processIdentifier == app.processIdentifier { deactivateOffice() }
+        histories[bid] = nil
+        axManager.forgetWindows(bundleID: bid)
+        guard settings.autoQuitWhenOfficeExits else { return }
 
         autoQuitWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
@@ -371,6 +390,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, TabBarPanelDelegate {
     }
 
     @objc private func onScreenChanged(_ note: Notification) {
+        scanGeneration += 1
         detectedInsetsCacheKey = ""
         refresh(force: true)
     }
@@ -386,8 +406,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, TabBarPanelDelegate {
             deactivateOffice()
             return
         }
-        if bid == Bundle.main.bundleIdentifier { return }
-        guard OfficeAppTheme.all[bid] != nil else {
+        if bid == Bundle.main.bundleIdentifier {
+            shortcuts.apply([:])
+            fallbackTimer?.invalidate()
+            debounceWorkItem?.cancel()
+            scanGeneration += 1
+            return
+        }
+        guard OfficeAppTheme.all[bid] != nil, settings.isEnabled, settings.isAppEnabled(bundleID: bid), AXIsProcessTrusted() else {
             deactivateOffice()
             return
         }
@@ -395,34 +421,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate, TabBarPanelDelegate {
     }
 
     private func activateOffice(app: NSRunningApplication, bundleID: String) {
-        if activeBundleID != bundleID {
-            axManager.cancelSaveAll()
+        if activeApp?.processIdentifier != app.processIdentifier {
+            deactivateOffice()
         }
         activeApp = app
         activeBundleID = bundleID
         lastSnapshotSignature = ""
         detectedInsetsCacheKey = ""
 
-        axManager.attachObserver(pid: app.processIdentifier) { [weak self] in
-            self?.scheduleRefresh()
+        axManager.attachObserver(pid: app.processIdentifier) { [weak self] element, name in
+            guard let self = self, self.activeApp?.isActive == true else { return }
+            if name == kAXMovedNotification, let anchor = self.lastAnchorElement,
+               CFEqual(element, anchor), self.panel.isVisible {
+                self.syncPanelPositionOnly()
+            } else {
+                self.scheduleRefresh()
+            }
         }
         startDragMonitor()
-        startHotkeyTap()
+        updateShortcuts()
 
-        fallbackTimer?.invalidate()
-        let timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
-            self?.refresh(force: false)
-        }
-        timer.tolerance = 0.5
-        fallbackTimer = timer
-
+        resetPoll()
         refresh(force: true)
     }
 
+    private func resetPoll() {
+        pollDelay = 2
+        schedulePoll()
+    }
+
+    private func schedulePoll() {
+        fallbackTimer?.invalidate()
+        guard activeApp?.isActive == true else { return }
+        let timer = Timer.scheduledTimer(withTimeInterval: pollDelay, repeats: false) { [weak self] _ in
+            guard let self = self else { return }
+            self.pollDelay = min(10, self.pollDelay * 2)
+            self.schedulePoll()
+            self.refresh(force: false)
+        }
+        timer.tolerance = 0.4
+        fallbackTimer = timer
+    }
+
     private func deactivateOffice() {
-        axManager.cancelSaveAll()
+        scanGeneration += 1
+        pendingScan = false
+        batch?.finish("已停止")
         activeApp = nil
         activeBundleID = nil
+        cachedScan = nil
         currentTabs = []
         lastAnchorElement = nil
         lastAnchorFrame = nil
@@ -434,14 +481,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, TabBarPanelDelegate {
         debounceWorkItem = nil
         axManager.detachObserver()
         stopDragMonitor()
-        stopHotkeyTap()
+        shortcuts.apply([:])
+        panel.clearSnapshot()
         fallbackTimer?.invalidate()
         fallbackTimer = nil
 
-        panel.orderOut(nil)
+        hidePanel()
     }
 
     private func scheduleRefresh() {
+        guard activeApp?.isActive == true, !isTitlebarDragging else { return }
+        resetPoll()
         debounceWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in self?.refresh(force: false) }
         debounceWorkItem = item
@@ -482,95 +532,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, TabBarPanelDelegate {
         isTitlebarDragging = false
     }
 
-    private func startHotkeyTap() {
-        guard hotkeyTap == nil else { return }
-        let mask = CGEventMask(1 << CGEventType.keyDown.rawValue)
-        let refcon = Unmanaged.passUnretained(self).toOpaque()
-        guard let tap = CGEvent.tapCreate(
-            tap: .cgSessionEventTap,
-            place: .headInsertEventTap,
-            options: .defaultTap,
-            eventsOfInterest: mask,
-            callback: { _, type, event, refcon -> Unmanaged<CGEvent>? in
-                guard let refcon = refcon else { return Unmanaged.passUnretained(event) }
-                let delegate = Unmanaged<AppDelegate>.fromOpaque(refcon).takeUnretainedValue()
-                if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-                    if let tap = delegate.hotkeyTap { CGEvent.tapEnable(tap: tap, enable: true) }
-                    return Unmanaged.passUnretained(event)
-                }
-                guard type == .keyDown else { return Unmanaged.passUnretained(event) }
-                return delegate.handleHotkeyEvent(event) ? nil : Unmanaged.passUnretained(event)
-            },
-            userInfo: refcon
-        ) else {
-            NSLog("MacDocTabs: CGEvent.tapCreate failed; global shortcuts disabled.")
+    private func updateShortcuts() {
+        guard activeApp?.isActive == true, batch == nil, settings.isEnabled,
+              let bid = activeBundleID, settings.isAppEnabled(bundleID: bid) else {
+            shortcuts.apply([:])
             return
         }
-
-        hotkeyTap = tap
-        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-        hotkeyRunLoopSource = source
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-        CGEvent.tapEnable(tap: tap, enable: true)
+        shortcuts.apply(OfficeShortcuts.bindings(
+            visible: panel.isVisible, hidden: isTemporarilyHidden, count: currentTabs.count,
+            selected: currentTabs.firstIndex(where: { $0.isActive }), hide: settings.hideModifier,
+            search: settings.searchModifier, cycle: settings.cycleModifier, numbers: settings.numberShortcutModifier,
+            canReopen: settings.reopenShortcut && lastClosedPath != nil && !isTemporarilyHidden &&
+                (panel.isVisible || cachedScan?.presentIDs.isEmpty == true)))
     }
 
-    private func stopHotkeyTap() {
-        if let tap = hotkeyTap {
-            CGEvent.tapEnable(tap: tap, enable: false)
-            if let src = hotkeyRunLoopSource {
-                CFRunLoopRemoveSource(CFRunLoopGetMain(), src, .commonModes)
-            }
-            CFMachPortInvalidate(tap)
+    private func handleShortcut(_ action: OfficeShortcuts.Action) {
+        guard let app = activeApp, app.isActive, batch == nil,
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier else { return }
+        switch action {
+        case .hide: toggleTempHide()
+        case .search: tabBarDidRequestQuickSearch()
+        case .reopen: tabBarDidReopen()
+        case .next:
+            if settings.recentSwitch && previousTab != nil { tabBarDidSelectPrevious() }
+            else { switchByOffset(1) }
+        case .previous: switchByOffset(-1)
+        default: switchToIndex(action.index)
         }
-        hotkeyTap = nil
-        hotkeyRunLoopSource = nil
-    }
-
-    private func handleHotkeyEvent(_ event: CGEvent) -> Bool {
-        guard settings.isEnabled, activeApp != nil,
-              let bid = activeBundleID, settings.isAppEnabled(bundleID: bid),
-              NSWorkspace.shared.frontmostApplication?.bundleIdentifier == bid else { return false }
-        let flags = event.flags
-        let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
-
-        let hasCtrl = flags.contains(.maskControl)
-        let hasAlt = flags.contains(.maskAlternate)
-        let hasCmd = flags.contains(.maskCommand)
-        let hasShift = flags.contains(.maskShift)
-
-        if settings.enableHideShortcut && hasCmd && !hasCtrl && !hasAlt && !hasShift && keyCode == Int64(kVK_ANSI_H) {
-            if isTemporarilyHidden || !currentTabs.isEmpty {
-                DispatchQueue.main.async { [weak self] in self?.toggleTempHide() }
-                return true
-            }
-        }
-
-        guard !currentTabs.isEmpty else { return false }
-
-        if hasCtrl && !hasCmd && !hasAlt && keyCode == Int64(kVK_Tab) {
-            DispatchQueue.main.async { [weak self] in self?.switchByOffset(hasShift ? -1 : 1) }
-            return true
-        }
-
-        if settings.enableQuickSearchShortcut && hasCtrl && !hasCmd && !hasAlt && !hasShift && keyCode == Int64(kVK_ANSI_K) {
-            DispatchQueue.main.async { [weak self] in self?.tabBarDidRequestQuickSearch() }
-            return true
-        }
-
-        let matchModifier: Bool
-        switch settings.numberShortcutModifier {
-        case .control: matchModifier = hasCtrl && !hasAlt && !hasCmd && !hasShift
-        case .controlOption: matchModifier = hasCtrl && hasAlt && !hasCmd && !hasShift
-        case .commandOption: matchModifier = !hasCtrl && hasAlt && hasCmd && !hasShift
-        case .disabled: matchModifier = false
-        }
-
-        if matchModifier, let idx = numberKeyCodes.firstIndex(of: keyCode) {
-            DispatchQueue.main.async { [weak self] in self?.switchToIndex(idx) }
-            return true
-        }
-
-        return false
     }
 
     private func switchByOffset(_ delta: Int) {
@@ -623,16 +611,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, TabBarPanelDelegate {
 
     private func syncPanelPositionOnly() {
         guard settings.isEnabled, panel.isVisible, AXWindowManager.hasAvailableScreens,
-              let anchor = lastAnchorElement,
-              let wf = axManager.getFrame(anchor) else { return }
-
-        lastAnchorFrame = wf
-        let barAX = computeBarAXFrame(windowFrame: wf, bundleID: activeBundleID)
-        if lastBarWidth > 0 && abs(barAX.width - lastBarWidth) > 1 {
-            refresh(force: true)
-            return
+              let anchor = lastAnchorElement else { return }
+        guard !readingFrame else { pendingFrame = true; return }
+        readingFrame = true
+        let generation = scanGeneration
+        axManager.readFrame(anchor) { [weak self] frame in
+            guard let self = self else { return }
+            self.readingFrame = false
+            defer {
+                if self.pendingFrame {
+                    self.pendingFrame = false
+                    self.syncPanelPositionOnly()
+                }
+            }
+            guard self.scanGeneration == generation, self.panel.isVisible, self.activeApp?.isActive == true,
+                  let current = self.lastAnchorElement, CFEqual(current, anchor), let wf = frame else { return }
+            self.lastAnchorFrame = wf
+            let barAX = self.computeBarAXFrame(windowFrame: wf, bundleID: self.activeBundleID)
+            if self.lastBarWidth > 0 && abs(barAX.width - self.lastBarWidth) > 1 {
+                self.scheduleRefresh()
+                return
+            }
+            self.panel.updatePositionOnly(cocoaFrame: AXWindowManager.axToCocoa(rect: barAX))
         }
-        panel.updatePositionOnly(cocoaFrame: AXWindowManager.axToCocoa(rect: barAX))
     }
 
     private func refresh(force: Bool) {
@@ -643,69 +644,91 @@ final class AppDelegate: NSObject, NSApplicationDelegate, TabBarPanelDelegate {
             return
         }
         guard AXWindowManager.hasAvailableScreens else {
-            panel.orderOut(nil)
+            hidePanel()
             return
         }
         guard settings.isEnabled, !isTemporarilyHidden,
               let app = activeApp, let bid = activeBundleID,
               settings.isAppEnabled(bundleID: bid),
-              let theme = OfficeAppTheme.all[bid], !app.isHidden else {
-            panel.orderOut(nil)
+              OfficeAppTheme.all[bid] != nil, !app.isHidden else {
+            hidePanel()
             return
         }
 
-        let (tabs, _) = axManager.collectTabs(for: app, bundleID: bid, persistence: persistence)
-        currentTabs = tabs
-        guard !tabs.isEmpty else {
-            panel.orderOut(nil)
-            return
-        }
-
-        // anchorTab is already validated (standard window, >=200x120, non-minimized, with fresh frame) by collectTabs
-        guard let anchorTab = tabs.first(where: { $0.isActive && !$0.isMinimized }) ?? tabs.first(where: { !$0.isMinimized }) else {
-            panel.orderOut(nil)
-            return
-        }
-
-        let anchor = anchorTab.element
-        let wf = anchorTab.frame
-        lastAnchorElement = anchor
-
-        if anchorTab.isFullScreen || axManager.hasModalSheetOrDialog(app: app, anchorWindow: anchor) {
-            panel.orderOut(nil)
-            return
-        }
-
-        lastAnchorFrame = wf
-
-        let insetKey = "\(anchorTab.id)|\(Int(wf.width))x\(Int(wf.height))"
-        if settings.autoAvoidTitlebarButtons {
-            if force || detectedInsetsCacheKey != insetKey {
-                detectedInsets = axManager.detectTitlebarSafeInsets(for: anchor, windowFrame: wf)
-                detectedInsetsCacheKey = insetKey
+        guard app.isActive, !isTitlebarDragging else { return }
+        guard !scanning else { pendingScan = true; return }
+        scanning = true
+        let generation = scanGeneration
+        axManager.scan(app: app, avoid: settings.autoAvoidTitlebarButtons, cacheKey: detectedInsetsCacheKey) { [weak self] result in
+            guard let self = self else { return }
+            self.scanning = false
+            defer {
+                if self.pendingScan {
+                    self.pendingScan = false
+                    self.refresh(force: true)
+                }
             }
-        } else {
-            detectedInsets = (nil, nil)
-            detectedInsetsCacheKey = ""
+            guard generation == self.scanGeneration, self.activeApp?.processIdentifier == app.processIdentifier,
+                  !self.isTemporarilyHidden, !app.isHidden, !app.isTerminated else { return }
+            guard let result = result else {
+                self.detectedInsetsCacheKey = ""
+                self.hidePanel()
+                return
+            }
+            self.cachedScan = result
+            if result.windows.isEmpty { self.panel.clearSnapshot() }
+            let tabs = self.axManager.collectTabs(result, bundleID: bid, persistence: self.persistence)
+            self.currentTabs = TabPresentation.arrange(tabs, grouping: self.settings.grouping)
+            self.histories[bid, default: TabHistory()].observe(tabs, present: result.presentIDs,
+                                                            recordFocus: self.batch == nil && !result.blocked)
+            guard !result.blocked, let anchor = self.currentTabs.first(where: { $0.isActive }) else {
+                self.hidePanel()
+                self.lastAnchorFrame = nil
+                self.lastAnchorElement = nil
+                return
+            }
+            self.lastAnchorFrame = anchor.frame
+            self.lastAnchorElement = anchor.element
+            if !self.settings.autoAvoidTitlebarButtons {
+                self.detectedInsets = (nil, nil)
+                self.detectedInsetsCacheKey = ""
+            } else if let insets = result.insets {
+                self.detectedInsets = insets
+                self.detectedInsetsCacheKey = result.insetKey
+            }
+            self.renderTabs(force: force)
         }
+    }
 
+    private func hidePanel() {
+        panel.orderOut(nil)
+        updateShortcuts()
+    }
+
+    private func renderTabs(force: Bool) {
+        defer { updateShortcuts() }
+        guard let bid = activeBundleID, let theme = OfficeAppTheme.all[bid],
+              let wf = lastAnchorFrame, !isTemporarilyHidden else { return }
+        let tabs = currentTabs
         let barAX = computeBarAXFrame(windowFrame: wf, bundleID: bid)
-        guard barAX.width >= 80 else {
-            panel.orderOut(nil)
+        guard barAX.width >= 200 else {
+            hidePanel()
             return
         }
         lastBarWidth = barAX.width
 
         let cursorStart = TabBarContentView.cursorStart
         let dropdownW: CGFloat = (tabs.count >= 10) ? 34 : 26
-        let availW = max(100, barAX.width - cursorStart - 22 - 22 - dropdownW - 8 - 10)
+        let availW = max(1, barAX.width - cursorStart - 22 - 22 - dropdownW - 8 - 10)
         let maxVisible = max(1, Int(floor(availW / settings.tabWidthMode.minWidth)))
 
+        let resized = visibleCount != maxVisible
+        visibleCount = maxVisible
         let activeIdx = tabs.firstIndex(where: { $0.isActive }) ?? 0
         let activeKey = tabs[activeIdx].stableKey
         var offset = scrollOffsetByApp[bid] ?? 0
 
-        if lastActiveKeyByApp[bid] != activeKey {
+        if resized || lastActiveKeyByApp[bid] != activeKey {
             lastActiveKeyByApp[bid] = activeKey
             if activeIdx < offset {
                 offset = activeIdx
@@ -738,62 +761,131 @@ final class AppDelegate: NSObject, NSApplicationDelegate, TabBarPanelDelegate {
 
     // MARK: - TabBarPanelDelegate
 
+    var previousTab: OfficeTabItem? {
+        guard let bid = activeBundleID else { return nil }
+        return histories[bid]?.previous(in: currentTabs)
+    }
+
+    var lastClosedPath: String? {
+        guard let bid = activeBundleID, !reopening.contains(bid) else { return nil }
+        return histories[bid]?.closed.first
+    }
+
+    func tabBarDidSelectPrevious() {
+        if let tab = previousTab { tabBarDidSelectTab(tab) }
+    }
+
+    func tabBarDidReopen() {
+        guard batch == nil, let bid = activeBundleID, let path = lastClosedPath else { return }
+        reopening.insert(bid)
+        updateShortcuts()
+        axManager.openDocument(path: path, bundleID: bid) { [weak self] ok in
+            guard let self = self else { return }
+            self.reopening.remove(bid)
+            self.histories[bid]?.forget(path)
+            self.updateShortcuts()
+            if !ok {
+                let alert = NSAlert()
+                alert.messageText = "无法重新打开文档"
+                alert.informativeText = path
+                alert.runModal()
+            }
+            self.syncFrontmostApp()
+        }
+    }
+
     func tabBarDidSelectTab(_ tab: OfficeTabItem) {
         guard let app = activeApp, let bid = activeBundleID else { return }
+        guard batch == nil else { return }
         axManager.focusWindow(item: tab, app: app, bundleID: bid, syncFrame: settings.syncWindowFrame)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in self?.refresh(force: true) }
     }
 
     func tabBarDidCloseTab(_ tab: OfficeTabItem) {
+        guard batch == nil else { return }
         axManager.closeWindow(tab.element)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in self?.refresh(force: true) }
     }
 
     func tabBarDidCloseTabs(_ tabs: [OfficeTabItem]) {
-        for t in tabs { axManager.closeWindow(t.element) }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in self?.refresh(force: true) }
+        startBatch(.close, tabs: tabs)
     }
 
     func tabBarDidSaveAllTabs() {
-        guard let app = activeApp else { return }
-        axManager.saveAllWindows(tabs: currentTabs, app: app) { [weak self] in self?.refresh(force: true) }
+        startBatch(.save, tabs: currentTabs)
+    }
+
+    private func startBatch(_ action: BatchOperation.Action, tabs: [OfficeTabItem]) {
+        guard batch == nil, let app = activeApp, !tabs.isEmpty else { return }
+        batch = BatchOperation(action: action, tabs: tabs, app: app, ax: axManager) { [weak self] in
+            self?.batch = nil
+            self?.updateShortcuts()
+            self?.scheduleRefresh()
+        }
+        updateShortcuts()
+        batch?.start()
+    }
+
+    private func updateTabMetadata() {
+        guard let snapshot = cachedScan, let bid = activeBundleID, panel.isVisible else {
+            refresh(force: true)
+            return
+        }
+        let tabs = axManager.collectTabs(snapshot, bundleID: bid, persistence: persistence)
+        lastActiveKeyByApp[bid] = nil
+        currentTabs = TabPresentation.arrange(tabs, grouping: settings.grouping)
+        renderTabs(force: true)
     }
 
     func tabBarDidTogglePin(_ tab: OfficeTabItem) {
+        guard batch == nil else { return }
         guard let bid = activeBundleID else { return }
         persistence.togglePin(bundleID: bid, key: tab.stableKey)
-        refresh(force: true)
+        updateTabMetadata()
     }
 
-    func tabBarDidRequestAlias(_ tab: OfficeTabItem) {
+    func tabBarDidRequestAlias(_ tab: OfficeTabItem) { editLabel(tab, group: false) }
+    func tabBarDidRequestGroup(_ tab: OfficeTabItem) { editLabel(tab, group: true) }
+
+    private func editLabel(_ tab: OfficeTabItem, group: Bool) {
         guard let originBundleID = activeBundleID else { return }
         let originKey = tab.stableKey
         let alert = NSAlert()
-        alert.messageText = "设置标签显示别名"
-        alert.informativeText = "仅修改标签栏显示名称，不会重命名原文件。留空可恢复默认标题。"
+        alert.messageText = group ? "设置标签分组" : "设置标签显示别名"
+        alert.informativeText = group ? "相同名称的标签会排在一起。留空可移出分组。" : "仅修改标签栏显示名称，不会重命名原文件。留空可恢复默认标题。"
         alert.addButton(withTitle: "确定")
         alert.addButton(withTitle: "取消")
         let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
-        input.stringValue = (tab.displayTitle != tab.title) ? tab.displayTitle : ""
-        input.placeholderString = tab.title
+        input.stringValue = (group ? tab.customGroup : persistence.getAlias(bundleID: originBundleID, key: originKey)) ?? ""
+        input.placeholderString = group ? "输入分组名称" : tab.title
         alert.accessoryView = input
+        alert.window.initialFirstResponder = input
+        let originalApp = activeApp
+        defer { originalApp?.activate(options: []) }
         NSApp.activate(ignoringOtherApps: true)
         if alert.runModal() == .alertFirstButtonReturn {
-            persistence.setAlias(bundleID: originBundleID, key: originKey, alias: input.stringValue)
-            refresh(force: true)
+            if group {
+                persistence.setGroup(originBundleID, originKey, input.stringValue)
+                settings.grouping = .custom
+            } else {
+                persistence.setAlias(bundleID: originBundleID, key: originKey, alias: input.stringValue)
+            }
+            updateTabMetadata()
         }
     }
 
     func tabBarDidSetColor(_ tab: OfficeTabItem, colorHex: String?) {
         guard let bid = activeBundleID else { return }
         persistence.setColorHex(bundleID: bid, key: tab.stableKey, hex: colorHex)
-        refresh(force: true)
+        updateTabMetadata()
     }
 
     func tabBarDidReorder(fromKey: String, toKey: String) -> Bool {
         guard let bid = activeBundleID else { return false }
+        guard currentTabs.first(where: { $0.stableKey == fromKey })?.group ==
+              currentTabs.first(where: { $0.stableKey == toKey })?.group else { return false }
         let changed = axManager.reorderTab(bundleID: bid, fromKey: fromKey, toKey: toKey, persistence: persistence)
-        if changed { refresh(force: true) }
+        if changed { updateTabMetadata() }
         return changed
     }
 
@@ -811,12 +903,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, TabBarPanelDelegate {
 
     func tabBarDidRequestSaveSession() {
         guard let bid = activeBundleID else { return }
-        let docs = currentTabs.map { SessionDoc(bundleID: bid, path: $0.documentPath, title: $0.title) }
-        guard !docs.isEmpty else { return }
+        let docs = currentTabs.compactMap { tab in
+            tab.documentPath.map { SessionDoc(bundleID: bid, path: $0, title: tab.title) }
+        }
+        let omitted = currentTabs.count - docs.count
+        guard !docs.isEmpty else {
+            let warning = NSAlert()
+            warning.messageText = "没有可恢复的本地文件，请先保存文档。"
+            warning.runModal()
+            return
+        }
 
         let alert = NSAlert()
         alert.messageText = "保存当前工作区会话"
-        alert.informativeText = "将保存当前 \(docs.count) 个文档，以便日后一键重新打开。"
+        alert.informativeText = "将保存当前 \(docs.count) 个文档，以便日后一键重新打开。" + (omitted > 0 ? "另有 \(omitted) 个文档无本地路径，将跳过。" : "")
         alert.addButton(withTitle: "保存")
         alert.addButton(withTitle: "取消")
         let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
@@ -833,22 +933,71 @@ final class AppDelegate: NSObject, NSApplicationDelegate, TabBarPanelDelegate {
     }
 
     func tabBarDidRequestRestoreSession(_ session: TabSession) {
+        let group = DispatchGroup()
+        var failures: [String] = []
+        var opened = Set<String>()
         for doc in session.docs {
-            if let path = doc.path { axManager.openDocument(path: path, bundleID: doc.bundleID) }
+            guard let path = doc.path else { failures.append(doc.title); continue }
+            guard opened.insert(path).inserted else { continue }
+            group.enter()
+            axManager.openDocument(path: path, bundleID: doc.bundleID) { success in
+                if !success { failures.append(doc.title) }
+                group.leave()
+            }
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.refresh(force: true) }
+        group.notify(queue: .main) { [weak self] in
+            self?.refresh(force: true)
+            guard !failures.isEmpty else { return }
+            let alert = NSAlert()
+            alert.messageText = "有 \(failures.count) 个文档缺失或无法打开"
+            alert.informativeText = failures.joined(separator: "\n")
+            NSApp.activate(ignoringOtherApps: true)
+            alert.runModal()
+        }
     }
 
     func tabBarDidRequestQuickSearch() {
-        guard let bid = activeBundleID else { return }
-        let panel = quickSearch ?? {
-            let qs = QuickSearchPanel()
-            qs.onSelectTab = { [weak self] tab in self?.tabBarDidSelectTab(tab) }
-            qs.onSelectRecent = { [weak self] path in self?.tabBarDidOpenRecent(path) }
-            quickSearch = qs
-            return qs
-        }()
-        panel.show(tabs: currentTabs, recentDocs: persistence.getRecent(bundleID: bid), relativeTo: lastAnchorFrame)
+        guard let bid = activeBundleID, batch == nil else { return }
+        let panel = quickSearch ?? QuickSearchPanel()
+        quickSearch = panel
+        panel.onCancel = { [weak self] in self?.activeApp?.activate(options: []) }
+        panel.onSelectTab = { [weak self] target, tab in
+            guard let self = self,
+                  let app = NSRunningApplication.runningApplications(withBundleIdentifier: target).first,
+                  self.axManager.containsWindow(tab.element, in: AXUIElementCreateApplication(app.processIdentifier)) == true else {
+                NSSound.beep()
+                return
+            }
+            self.axManager.focusWindow(item: tab, app: app, bundleID: target, syncFrame: self.settings.syncWindowFrame)
+        }
+        panel.onSelectRecent = { [weak self] target, path in
+            self?.axManager.openDocument(path: path, bundleID: target) { ok in
+                if !ok { NSSound.beep() }
+            }
+        }
+        let token = panel.show(bundleID: bid, tabs: currentTabs, recentDocs: persistence.getRecent(bundleID: bid),
+                               relativeTo: lastAnchorFrame)
+        for other in OfficeAppTheme.all.keys.sorted() where other != bid && settings.isAppEnabled(bundleID: other) {
+            let recent = persistence.getRecent(bundleID: other)
+            guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: other).first else {
+                panel.append(bundleID: other, tabs: [], recentDocs: recent, generation: token)
+                continue
+            }
+            // Read only when the user opens search. Do not attach background observers or change recent order.
+            searchReader.scan(app: app, avoid: false, cacheKey: "") { [weak self, weak panel] scan in
+                guard let self = self, let panel = panel, panel.isVisible else { return }
+                let tabs = (scan?.windows ?? []).map { row in
+                    let key = row.baseKey
+                    return OfficeTabItem(id: row.wid, stableKey: key, element: row.element, title: row.title,
+                        displayTitle: self.persistence.getAlias(bundleID: other, key: key) ?? row.title,
+                        customGroup: self.persistence.group(other, key), isActive: false, isMinimized: row.isMinimized,
+                        isFullScreen: row.isFullScreen, isPinned: self.persistence.isPinned(bundleID: other, key: key),
+                        isEdited: row.isEdited, customColorHex: nil, frame: row.frame, documentPath: row.docPath)
+                }
+                panel.append(bundleID: other, tabs: TabPresentation.arrange(tabs, grouping: .none),
+                             recentDocs: recent, generation: token)
+            }
+        }
     }
 
     func tabBarDidRequestOpenSettings() {
@@ -864,10 +1013,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, TabBarPanelDelegate {
     func tabBarDidScroll(delta: Int) {
         guard let bid = activeBundleID else { return }
         let cur = scrollOffsetByApp[bid] ?? 0
-        let next = max(0, min(max(0, currentTabs.count - 1), cur + delta))
+        let next = max(0, min(max(0, currentTabs.count - visibleCount), cur + delta))
         if next != cur {
             scrollOffsetByApp[bid] = next
-            refresh(force: true)
+            renderTabs(force: true)
         }
     }
 
@@ -883,6 +1032,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, TabBarPanelDelegate {
             let nextRight = max(14, min(max(14, wf.width - curLeft - 200), curRight - deltaX))
             settings.setRightInset(nextRight, for: bid, notify: commit)
         }
-        if !commit { refresh(force: true) }
+        if !commit { renderTabs(force: true) }
     }
 }

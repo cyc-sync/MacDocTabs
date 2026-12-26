@@ -1,21 +1,26 @@
 import Cocoa
 
 final class QuickSearchPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSource, NSTableViewDelegate {
-    private enum SearchEntry {
-        case openTab(OfficeTabItem)
-        case recentDoc(RecentDoc)
+    private struct SearchEntry {
+        let bundleID: String
+        let title: String
+        let path: String?
+        let tab: OfficeTabItem?
+        let index: SearchIndex
+        var identity: String { bundleID + (tab.map { "#\($0.id)" } ?? (path ?? "")) }
     }
 
     private let searchField = NSTextField()
     private let tableView = NSTableView()
     private let scrollView = NSScrollView()
 
-    private var allTabs: [OfficeTabItem] = []
-    private var recentDocs: [RecentDoc] = []
+    private var entries: [SearchEntry] = []
     private var filtered: [SearchEntry] = []
+    private var generation = 0
 
-    var onSelectTab: ((OfficeTabItem) -> Void)?
-    var onSelectRecent: ((String) -> Void)?
+    var onSelectTab: ((String, OfficeTabItem) -> Void)?
+    var onSelectRecent: ((String, String) -> Void)?
+    var onCancel: (() -> Void)?
 
     init() {
         super.init(
@@ -38,7 +43,7 @@ final class QuickSearchPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSourc
         visual.autoresizingMask = [.width, .height]
 
         searchField.frame = NSRect(x: 16, y: 274, width: 428, height: 30)
-        searchField.placeholderString = "搜索已打开的文档或最近文件… (↑↓ 选择，Enter 跳转，Esc 关闭)"
+        searchField.placeholderString = "搜索 Office 文档 · 支持拼音首字母、目录和分组"
         searchField.isBezeled = false
         searchField.focusRingType = .none
         searchField.drawsBackground = false
@@ -73,12 +78,11 @@ final class QuickSearchPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSourc
         contentView = visual
     }
 
-    func show(tabs: [OfficeTabItem], recentDocs: [RecentDoc], relativeTo windowFrame: CGRect?) {
-        self.allTabs = tabs
-        let openPaths = Set(tabs.compactMap { $0.documentPath })
-        self.recentDocs = recentDocs.filter { !openPaths.contains($0.path) }
+    func show(bundleID: String, tabs: [OfficeTabItem], recentDocs: [RecentDoc], relativeTo windowFrame: CGRect?) -> Int {
+        generation += 1
+        entries = []
         searchField.stringValue = ""
-        applyFilter()
+        append(bundleID: bundleID, tabs: tabs, recentDocs: recentDocs, generation: generation)
 
         if let wf = windowFrame {
             let cocoaWF = AXWindowManager.axToCocoa(rect: wf)
@@ -90,12 +94,28 @@ final class QuickSearchPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSourc
         NSApp.activate(ignoringOtherApps: true)
         makeKeyAndOrderFront(nil)
         makeFirstResponder(searchField)
+        return generation
+    }
+
+    func append(bundleID: String, tabs: [OfficeTabItem], recentDocs: [RecentDoc], generation: Int) {
+        guard generation == self.generation, let theme = OfficeAppTheme.all[bundleID] else { return }
+        let paths = Set(tabs.compactMap { $0.documentPath })
+        for tab in tabs {
+            let labels = [tab.title, tab.displayTitle, tab.customGroup ?? "", theme.name]
+            entries.append(SearchEntry(bundleID: bundleID, title: tab.displayTitle, path: tab.documentPath, tab: tab,
+                                       index: SearchIndex(labels, path: tab.documentPath)))
+        }
+        for doc in recentDocs where !paths.contains(doc.path) {
+            entries.append(SearchEntry(bundleID: bundleID, title: doc.title, path: doc.path, tab: nil,
+                                       index: SearchIndex([doc.title, theme.name], path: doc.path)))
+        }
+        applyFilter(keepSelection: true)
     }
 
     private func dismissAndClear() {
+        generation += 1
+        entries = []
         orderOut(nil)
-        allTabs.removeAll(keepingCapacity: false)
-        recentDocs.removeAll(keepingCapacity: false)
         filtered.removeAll(keepingCapacity: false)
         tableView.reloadData()
     }
@@ -105,42 +125,35 @@ final class QuickSearchPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSourc
         if isVisible { dismissAndClear() }
     }
 
-    private func applyFilter() {
-        let q = searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        var res: [SearchEntry] = []
-
-        for tab in allTabs {
-            if q.isEmpty ||
-                tab.displayTitle.lowercased().contains(q) ||
-                tab.title.lowercased().contains(q) ||
-                (tab.documentPath?.lowercased().contains(q) ?? false) {
-                res.append(.openTab(tab))
-            }
-        }
-        for doc in recentDocs {
-            if q.isEmpty ||
-                doc.title.lowercased().contains(q) ||
-                doc.path.lowercased().contains(q) {
-                res.append(.recentDoc(doc))
-            }
-        }
-        filtered = res
+    private func applyFilter(keepSelection: Bool = false) {
+        let selected = keepSelection && filtered.indices.contains(tableView.selectedRow) ? filtered[tableView.selectedRow].identity : nil
+        let matches = entries.filter { $0.index.matches(searchField.stringValue) }
+        filtered = matches.filter { $0.tab != nil } + matches.filter { $0.tab == nil }
         tableView.reloadData()
         if !filtered.isEmpty {
-            tableView.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+            let row = filtered.firstIndex { $0.identity == selected } ?? 0
+            tableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            tableView.scrollRowToVisible(row)
         }
     }
 
     func controlTextDidChange(_ obj: Notification) { applyFilter() }
 
+    override func cancelOperation(_ sender: Any?) {
+        dismissAndClear()
+        onCancel?()
+    }
+
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
         if commandSelector == #selector(NSResponder.moveUp(_:)) {
+            guard !filtered.isEmpty else { return true }
             let row = max(0, tableView.selectedRow - 1)
             tableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
             tableView.scrollRowToVisible(row)
             return true
         }
         if commandSelector == #selector(NSResponder.moveDown(_:)) {
+            guard !filtered.isEmpty else { return true }
             let row = min(max(0, filtered.count - 1), tableView.selectedRow + 1)
             tableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
             tableView.scrollRowToVisible(row)
@@ -151,7 +164,7 @@ final class QuickSearchPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSourc
             return true
         }
         if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
-            dismissAndClear()
+            cancelOperation(nil)
             return true
         }
         return false
@@ -164,10 +177,8 @@ final class QuickSearchPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSourc
         guard row >= 0 && row < filtered.count else { return }
         let entry = filtered[row]
         dismissAndClear()
-        switch entry {
-        case .openTab(let tab): onSelectTab?(tab)
-        case .recentDoc(let doc): onSelectRecent?(doc.path)
-        }
+        if let tab = entry.tab { onSelectTab?(entry.bundleID, tab) }
+        else if let path = entry.path { onSelectRecent?(entry.bundleID, path) }
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int { filtered.count }
@@ -178,7 +189,7 @@ final class QuickSearchPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSourc
             let c = NSTableCellView()
             c.identifier = id
             let tf = NSTextField(labelWithString: "")
-            tf.lineBreakMode = .byTruncatingTail
+            tf.lineBreakMode = .byTruncatingMiddle
             tf.frame = NSRect(x: 8, y: 17, width: 410, height: 17)
             tf.font = NSFont.systemFont(ofSize: 13, weight: .medium)
             let sub = NSTextField(labelWithString: "")
@@ -194,17 +205,15 @@ final class QuickSearchPanel: NSPanel, NSTextFieldDelegate, NSTableViewDataSourc
 
         let entry = filtered[row]
         let subField = cell.subviews.compactMap { $0 as? NSTextField }.last
-        switch entry {
-        case .openTab(let tab):
-            var prefix = tab.isActive ? "● " : ""
+        let app = OfficeAppTheme.all[entry.bundleID]?.name ?? ""
+        var prefix = "[" + app + "] "
+        if let tab = entry.tab {
+            if tab.isActive { prefix += "● " }
             if tab.isPinned { prefix += "[固定] " }
             if tab.isMinimized { prefix += "[最小化] " }
-            cell.textField?.stringValue = prefix + tab.displayTitle
-            subField?.stringValue = tab.documentPath ?? "已打开窗口"
-        case .recentDoc(let doc):
-            cell.textField?.stringValue = "[最近] " + doc.title
-            subField?.stringValue = doc.path
-        }
+        } else { prefix += "[最近] " }
+        cell.textField?.stringValue = prefix + entry.title
+        subField?.stringValue = entry.path ?? "已打开窗口"
         return cell
     }
 }

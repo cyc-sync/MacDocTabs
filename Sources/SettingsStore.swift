@@ -89,8 +89,23 @@ final class SettingsStore {
         set { set(newValue, forKey: Keys.showFilePathTooltip) }
     }
 
+    var recentSwitch: Bool {
+        get { bool("recentSwitch", default: false) }
+        set { set(newValue, forKey: "recentSwitch") }
+    }
+
+    var reopenShortcut: Bool {
+        get { bool("reopenShortcut", default: true) }
+        set { set(newValue, forKey: "reopenShortcut") }
+    }
+
+    var grouping: TabGrouping {
+        get { rawEnum("tabGrouping", default: .none) }
+        set { set(newValue.rawValue, forKey: "tabGrouping") }
+    }
+
     var tabWidthMode: TabWidthMode {
-        get { rawEnum(Keys.tabWidthMode, default: .normal) }
+        get { rawEnum(Keys.tabWidthMode, default: .smart) }
         set { set(newValue.rawValue, forKey: Keys.tabWidthMode) }
     }
 
@@ -107,14 +122,19 @@ final class SettingsStore {
         set { set(newValue.rawValue, forKey: Keys.numberShortcutModifier) }
     }
 
-    var enableQuickSearchShortcut: Bool {
-        get { bool(Keys.enableQuickSearchShortcut, default: true) }
-        set { set(newValue, forKey: Keys.enableQuickSearchShortcut) }
+    var searchModifier: TabModifier {
+        get { rawEnum("searchModifier", default: bool(Keys.enableQuickSearchShortcut, default: true) ? .control : .disabled) }
+        set { set(newValue.rawValue, forKey: "searchModifier") }
     }
 
-    var enableHideShortcut: Bool {
-        get { bool(Keys.enableHideShortcut, default: true) }
-        set { set(newValue, forKey: Keys.enableHideShortcut) }
+    var hideModifier: TabModifier {
+        get { rawEnum("hideModifier", default: bool(Keys.enableHideShortcut, default: true) ? .controlOption : .disabled) }
+        set { set(newValue.rawValue, forKey: "hideModifier") }
+    }
+
+    var cycleModifier: TabModifier {
+        get { rawEnum("cycleModifier", default: .control) }
+        set { set(newValue.rawValue, forKey: "cycleModifier") }
     }
 
     var menuBarIconMode: MenuBarIconMode {
@@ -212,8 +232,13 @@ final class SettingsStore {
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
         do {
+            let done = DispatchSemaphore(value: 0)
+            process.terminationHandler = { _ in done.signal() }
             try process.run()
-            process.waitUntilExit()
+            if done.wait(timeout: .now() + 5) == .timedOut {
+                if process.isRunning { process.terminate() }
+                return -1
+            }
             return process.terminationStatus
         } catch {
             NSLog("launchctl error (\(args.joined(separator: " "))): \(error)")
@@ -304,6 +329,7 @@ final class TabPersistenceStore {
     private struct PersistedData: Codable {
         var tabOrder: [String: [String]] = [:]
         var pinnedKeys: [String: [String]] = [:]
+        var groups: [String: [String: String]]?
         var aliases: [String: [String: String]] = [:]
         var colors: [String: [String: String]] = [:]
         var recentFiles: [String: [RecentDoc]] = [:]
@@ -313,6 +339,13 @@ final class TabPersistenceStore {
     private var data = PersistedData()
     private let fileURL: URL
     private var saveWorkItem: DispatchWorkItem?
+
+    private let writer = DispatchQueue(label: "MacDocTabs.persistence", qos: .utility)
+
+    init(fileURL: URL) {
+        self.fileURL = fileURL
+        load()
+    }
 
     private init() {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -366,17 +399,54 @@ final class TabPersistenceStore {
 
     private func scheduleSave() {
         saveWorkItem?.cancel()
-        let item = DispatchWorkItem { [weak self] in self?.saveNow() }
+        let item = DispatchWorkItem { [weak self] in self?.enqueueWrite() }
         saveWorkItem = item
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: item)
     }
 
-    func saveNow() {
-        do {
-            try JSONEncoder().encode(data).write(to: fileURL, options: .atomic)
-        } catch {
-            NSLog("MacDocTabs: failed to write persistence.json: \(error)")
+    private func enqueueWrite() {
+        writer.async { [data, fileURL] in
+            do {
+                try JSONEncoder().encode(data).write(to: fileURL, options: .atomic)
+            } catch {
+                NSLog("MacDocTabs: failed to write persistence.json: \(error)")
+            }
         }
+    }
+
+    func saveNow() {
+        saveWorkItem?.cancel()
+        enqueueWrite()
+        writer.sync {}
+    }
+
+    func group(_ id: String, _ key: String) -> String? { data.groups?[id]?[key] }
+
+    func setGroup(_ id: String, _ key: String, _ name: String) {
+        let value = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if data.groups == nil { data.groups = [:] }
+        data.groups?[id, default: [:]][key] = value.isEmpty ? nil : value
+        scheduleSave()
+    }
+
+    func migrateKey(bundleID id: String, from old: String, to new: String) {
+        guard old != new else { return }
+        func replacing(_ list: [String]) -> [String] {
+            guard list.contains(old) else { return list }
+            return list.filter { $0 != new }.map { $0 == old ? new : $0 }
+        }
+        data.tabOrder[id] = replacing(data.tabOrder[id] ?? [])
+        data.pinnedKeys[id] = replacing(data.pinnedKeys[id] ?? [])
+        if let group = data.groups?[id]?.removeValue(forKey: old) {
+            data.groups?[id, default: [:]][new] = group
+        }
+        if let alias = data.aliases[id]?.removeValue(forKey: old) {
+            data.aliases[id, default: [:]][new] = alias
+        }
+        if let color = data.colors[id]?.removeValue(forKey: old) {
+            data.colors[id, default: [:]][new] = color
+        }
+        scheduleSave()
     }
 
     // MARK: - Order & Pins

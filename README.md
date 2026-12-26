@@ -27,9 +27,34 @@ A lightweight, native multi-document tab bar for **Microsoft Excel, Word, and Po
 | Shortcut | Action |
 | --- | --- |
 | `⌃K` | Quick keyword search across open tabs and recent files (can be disabled in Preferences) |
-| `⌘H` | Temporarily hide / restore the tab bar (can be disabled in Preferences) |
+| `⌃⌥H` | Hide or restore the tab bar (choose `⌘H` or disable in Preferences) |
 | `⌃Tab` / `⌃⇧Tab` | Switch to next / previous tab |
 | `⌃1` ~ `⌃9` | Jump to tab 1–9 (configurable to `⌃⌥`, `⌘⌥`, or disabled) |
+
+## v2.3 and v2.4
+
+- **Recent switching**. Use the grouping and switching submenu to make `⌃Tab` toggle between the last two active documents. Sequential switching remains the default and the reverse shortcut still follows tab order.
+- **Reopen**. Use `⇧⌘T` or the tab menu to reopen the last closed local file. Each Office app has a session-only history of up to 20 paths. Unsaved edits cannot be recovered.
+- **Paths**. Copy the full path, filename with extension or containing directory. Reveal files in Finder. Matching titles include distinguishing parent folders.
+- **Grouping**. Group by folder or assign a custom name from the context menu. Clear the name to ungroup. Pins stay first, drag within groups, and turn grouping off to restore manual order.
+- **Sizing**. Smart mode measures titles, compacts pins and truncates long labels in the middle. Explicit compact, normal and wide preferences remain in effect.
+- **Search**. Use `⌃K` to search open and recent documents across enabled Office apps. Search by app, title, alias, group, path, pinyin or initials. For example, `Excel ndys` matches 年度预算 in Excel. Other apps are queried only when search opens.
+
+Run `bash Tests/run.sh --pasteboard` from a desktop session to include isolated pasteboard tests. See the [acceptance report](docs/v2.4-test.md).
+
+## Usage notes
+
+- Excel can report a minimized workbook as an `AXDialog`. When it has a local file path, the tab remains available for restoration and counts as skipped in Save All. Dialogs without paths remain excluded.
+- The app uses macOS `RegisterEventHotKey` for available actions while Office is active. If another app owns a shortcut, choose another modifier in Preferences.
+- The watcher receives `NSWorkspace` notifications on the main run loop without creating an `NSApplication`. The tab bar releases cached snapshots when leaving Office or after the last document closes.
+
+- Choose modifiers or disable individual shortcuts in Preferences. With only one tab, Office receives `⌃Tab`.
+- Save All verifies focus before each save request and skips minimized windows and documents without a local path. Results reflect the Office edited flag. Disk writes and cloud sync cannot be verified from this flag. Hover over the summary for details.
+- Batch close waits for each window to disappear. Respond to any prompts in Office. If the window stays open after dismissing a prompt, the queue stops. Cancel stops future requests and cannot undo an action already sent.
+- Pins, aliases, colors and ordering follow a window when it first gains a local file path. New sessions only include documents with paths. Restore reports missing files and open failures.
+- Scrolling, sorting and color changes reuse cached window data. Idle foreground checks back off from 2 to 4, 8 and 10 seconds while window notifications still trigger updates.
+
+Run `bash Tests/run.sh` for offline checks using synthetic windows and temporary storage. No Office app is launched.
 
 ## Requirements
 
@@ -66,6 +91,9 @@ Sources/
 ├── main.swift                      # App entry point & --setup-office-watcher CLI
 ├── OfficeWatcher.swift             # Lightweight LaunchAgent helper for on-demand launch
 ├── AppDelegate.swift               # Menu bar, observers, hotkeys, and layout coordination
+├── TabFeatures.swift               # History, presentation, search and path actions
+├── OfficeShortcuts.swift           # Foreground hotkey registration and release
+├── BatchOperation.swift            # Serial save and close operations with status feedback
 ├── AXWindowManager.swift           # Batched Accessibility window collection & switching
 ├── TabBarPanel.swift               # Floating/embedded tab bar rendering & interactions
 ├── QuickSearchPanel.swift          # ⌃K quick search panel

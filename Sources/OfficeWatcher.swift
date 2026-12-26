@@ -7,10 +7,10 @@ private let officeBundleIDs: Set<String> = [
 ]
 private let mainAppBundleID = "com.local.MacDocTabs"
 
-final class OfficeWatcherDelegate: NSObject, NSApplicationDelegate {
+final class OfficeWatcherDelegate: NSObject {
     private var lastLaunchAttempt: TimeInterval = 0
 
-    func applicationDidFinishLaunching(_ notification: Notification) {
+    func start() {
         let wsNC = NSWorkspace.shared.notificationCenter
         wsNC.addObserver(
             self,
@@ -77,8 +77,8 @@ final class OfficeWatcherDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-let app = NSApplication.shared
-app.setActivationPolicy(.prohibited)
+// NSWorkspace delivers launch and activation notifications on the main run loop.
+// No application menus, windows or NSApplication event loop are needed.
 let watcherDelegate = OfficeWatcherDelegate()
-app.delegate = watcherDelegate
-app.run()
+watcherDelegate.start()
+RunLoop.main.run()

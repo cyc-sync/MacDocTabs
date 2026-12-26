@@ -1,6 +1,11 @@
 import Cocoa
 
 protocol TabBarPanelDelegate: AnyObject {
+    var previousTab: OfficeTabItem? { get }
+    var lastClosedPath: String? { get }
+    func tabBarDidSelectPrevious()
+    func tabBarDidReopen()
+    func tabBarDidRequestGroup(_ tab: OfficeTabItem)
     func tabBarDidSelectTab(_ tab: OfficeTabItem)
     func tabBarDidCloseTab(_ tab: OfficeTabItem)
     func tabBarDidCloseTabs(_ tabs: [OfficeTabItem])
@@ -120,6 +125,8 @@ final class TabBarPanel: NSPanel {
         contentView = host
     }
 
+    func clearSnapshot() { contentViewImpl.clearSnapshot() }
+
     func update(
         cocoaFrame: CGRect,
         theme: OfficeAppTheme,
@@ -151,7 +158,7 @@ final class TabBarPanel: NSPanel {
             ]
             if !isFloating {
                 effectiveAppearance.performAsCurrentDrawingAppearance {
-                    host.layer?.backgroundColor = NSColor.windowBackgroundColor.withAlphaComponent(0.92).cgColor
+                    host.layer?.backgroundColor = NSColor.windowBackgroundColor.withAlphaComponent(1).cgColor
                 }
             }
         }
@@ -198,7 +205,7 @@ final class TabBarContentView: NSView, NSViewToolTipOwner {
 
     private static let truncatingParagraph: NSParagraphStyle = {
         let p = NSMutableParagraphStyle()
-        p.lineBreakMode = .byTruncatingTail
+        p.lineBreakMode = .byTruncatingMiddle
         p.alignment = .left
         return p
     }()
@@ -258,6 +265,21 @@ final class TabBarContentView: NSView, NSViewToolTipOwner {
     private var resizeLastScreenX: CGFloat = 0
 
     private var scrollAccumulator: CGFloat = 0
+
+    func clearSnapshot() {
+        tabs = []
+        recentDocs = []
+        sessions = []
+        cachedLayout = nil
+        hitRegions = []
+        tabRectsCache = []
+        removeAllToolTips()
+        dragKey = nil
+        dragActive = false
+        hoverIndex = -1
+        hoverKind = nil
+        scrollAccumulator = 0
+    }
 
     override var isFlipped: Bool { true }
 
@@ -331,6 +353,7 @@ final class TabBarContentView: NSView, NSViewToolTipOwner {
         var lines = [tab.displayTitle != tab.title ? "\(tab.displayTitle) (\(tab.title))" : tab.title]
         if let path = tab.documentPath { lines.append(path) }
         var badges: [String] = []
+        if let group = tab.customGroup ?? tab.group { lines.append("分组 · " + group) }
         if tab.isPinned { badges.append("已固定") }
         if tab.isEdited { badges.append("未保存") }
         if tab.isMinimized { badges.append("已最小化") }
@@ -355,13 +378,12 @@ final class TabBarContentView: NSView, NSViewToolTipOwner {
         let dropdownW: CGFloat = (tabs.count >= 10) ? 34 : 26
         let searchBtnW: CGFloat = 22
         let newBtnW: CGFloat = 22
-        let availW = max(100, w - cursorStart - newBtnW - searchBtnW - dropdownW - 8 - rightPadding)
+        let availW = max(1, w - cursorStart - newBtnW - searchBtnW - dropdownW - 8 - rightPadding)
 
         let startIdx = max(0, min(scrollOffset, max(0, tabs.count - 1)))
         let endIdx = min(tabs.count - 1, startIdx + max(1, maxVisible) - 1)
-        let visibleCount = max(1, endIdx - startIdx + 1)
-        let widthMode = settings.tabWidthMode
-        let tabW = max(widthMode.minWidth, min(widthMode.maxWidth, floor(availW / CGFloat(visibleCount))))
+        let visible = Array(tabs.dropFirst(startIdx).prefix(max(1, maxVisible)))
+        let widths = TabPresentation.widths(visible, space: availW, mode: settings.tabWidthMode, fontSize: settings.tabFontSize)
 
         var regions: [HitRegion] = [
             HitRegion(kind: .resizeLeft, tabIndex: -1, rect: CGRect(x: 0, y: 0, width: 6, height: h)),
@@ -372,6 +394,7 @@ final class TabBarContentView: NSView, NSViewToolTipOwner {
 
         if !tabs.isEmpty && startIdx <= endIdx {
             for i in startIdx...endIdx {
+                let tabW = widths[i - startIdx]
                 let tabRect = CGRect(x: cursorX, y: 0, width: tabW, height: h)
                 tabRects.append((i, tabRect))
                 if !tabs[i].isPinned {
@@ -461,6 +484,15 @@ final class TabBarContentView: NSView, NSViewToolTipOwner {
                 NSRect(x: drawRect.maxX - 0.5, y: 6, width: 1, height: h - 12).fill()
             }
 
+            if let group = tab.group, idx == scrollOffset || tabs[idx-1].group != group {
+                tabAccent.withAlphaComponent(0.8).setFill()
+                NSBezierPath(roundedRect: CGRect(x: drawRect.minX, y: 6, width: 2, height: h-12), xRadius: 1, yRadius: 1).fill()
+            }
+            if isDragged {
+                tabAccent.setFill()
+                let edge = dragCurrentX >= dragStartX ? tabRect.maxX - 2 : tabRect.minX
+                NSRect(x: edge, y: 2, width: 2, height: h-4).fill()
+            }
             var textPadL: CGFloat = 8
             if tab.isPinned {
                 tabAccent.setFill()
@@ -473,6 +505,8 @@ final class TabBarContentView: NSView, NSViewToolTipOwner {
             }
 
             if settings.showUnsavedDot && tab.isEdited {
+                NSColor.windowBackgroundColor.setFill()
+                NSBezierPath(ovalIn: CGRect(x: drawRect.minX + textPadL - 1, y: floor(h / 2) - 3.5, width: 7, height: 7)).fill()
                 NSColor.systemOrange.setFill()
                 NSBezierPath(ovalIn: CGRect(x: drawRect.minX + textPadL, y: floor(h / 2) - 2.5, width: 5, height: 5)).fill()
                 textPadL += 8
@@ -512,6 +546,15 @@ final class TabBarContentView: NSView, NSViewToolTipOwner {
             }
         }
 
+        if let first = layout.tabRects.first, let last = layout.tabRects.last {
+            let fade = NSGradient(starting: NSColor.windowBackgroundColor.withAlphaComponent(0.9), ending: .clear)
+            if first.index > 0 {
+                fade?.draw(in: CGRect(x: first.rect.minX, y: 2, width: 10, height: h-4), angle: 0)
+            }
+            if last.index < tabs.count - 1 {
+                fade?.draw(in: CGRect(x: last.rect.maxX-9, y: 2, width: 9, height: h-4), angle: 180)
+            }
+        }
         // "+" new document button
         if hoverKind == .newButton {
             NSColor.labelColor.withAlphaComponent(0.08).setFill()
@@ -719,7 +762,7 @@ final class TabBarContentView: NSView, NSViewToolTipOwner {
         if abs(scrollAccumulator) >= threshold {
             let steps = Int(scrollAccumulator / threshold)
             scrollAccumulator -= CGFloat(steps) * threshold
-            delegate?.tabBarDidScroll(delta: steps > 0 ? -1 : 1)
+            delegate?.tabBarDidScroll(delta: -steps)
         }
     }
 
@@ -754,6 +797,21 @@ final class TabBarContentView: NSView, NSViewToolTipOwner {
 
     private func appendStyleAndAppItems(to menu: NSMenu) {
         menu.addItem(.separator())
+        if let prev = delegate?.previousTab {
+            addMenuItem(to: menu, title: "返回上次使用的标签", action: #selector(onPrevious), toolTip: prev.displayTitle)
+        }
+        if let path = delegate?.lastClosedPath {
+            let hint = settings.reopenShortcut ? "  ⇧⌘T" : ""
+            addMenuItem(to: menu, title: "重新打开关闭的标签" + hint, action: #selector(onReopen), toolTip: path)
+        }
+        let groups = NSMenu()
+        for mode in TabGrouping.allCases {
+            addMenuItem(to: groups, title: mode.rawValue, action: #selector(onGrouping(_:)), represented: mode.rawValue,
+                        state: settings.grouping == mode ? .on : .off)
+        }
+        addMenuItem(to: groups, title: "优先切换到上次使用的标签", action: #selector(onToggleRecent),
+                    state: settings.recentSwitch ? .on : .off)
+        addMenuItem(to: menu, title: "分组与切换", submenu: groups)
         addMenuItem(to: menu, title: "保存全部文档", action: #selector(onSaveAll))
         addMenuItem(to: menu, title: "关闭全部非固定标签", action: #selector(onCloseAll), enabled: tabs.contains { !$0.isPinned })
         menu.addItem(.separator())
@@ -786,7 +844,12 @@ final class TabBarContentView: NSView, NSViewToolTipOwner {
 
     private func showAllTabsMenu(at point: CGPoint) {
         let menu = NSMenu()
+        var lastGroup: String?
         for tab in tabs {
+            if let group = tab.group, group != lastGroup {
+                addMenuItem(to: menu, title: "▾ " + group, enabled: false)
+                lastGroup = group
+            }
             var prefix = ""
             if tab.isPinned { prefix += "[固定] " }
             if tab.isMinimized { prefix += "[最小化] " }
@@ -806,6 +869,7 @@ final class TabBarContentView: NSView, NSViewToolTipOwner {
         addMenuItem(to: menu, title: tab.isPinned ? "取消固定" : "固定标签", action: #selector(onCtxPin(_:)), represented: ref)
         addMenuItem(to: menu, title: "设置显示别名…", action: #selector(onCtxAlias(_:)), represented: ref)
 
+        addMenuItem(to: menu, title: "设置分组…", action: #selector(onGroup(_:)), represented: ref)
         let colorMenu = NSMenu()
         for tag in TabColorTag.allCases {
             let colorRef = MenuTabRef(stableKey: key, colorHex: tag.rawValue.isEmpty ? nil : tag.rawValue)
@@ -820,7 +884,9 @@ final class TabBarContentView: NSView, NSViewToolTipOwner {
 
         menu.addItem(.separator())
         addMenuItem(to: menu, title: "复制文档标题", action: #selector(onCtxCopyTitle(_:)), represented: ref)
-        addMenuItem(to: menu, title: "复制文件路径", action: #selector(onCtxCopyPath(_:)), represented: ref, enabled: tab.documentPath != nil)
+        for part in PathPart.allCases {
+            addMenuItem(to: menu, title: part.rawValue, action: #selector(onCtxCopyPath(_:)), represented: ref, enabled: tab.documentPath != nil)
+        }
         addMenuItem(to: menu, title: "在访达中显示", action: #selector(onCtxReveal(_:)), represented: ref, enabled: tab.documentPath != nil)
 
         appendStyleAndAppItems(to: menu)
@@ -829,6 +895,16 @@ final class TabBarContentView: NSView, NSViewToolTipOwner {
 
     @objc private func onSelectMenuTab(_ sender: NSMenuItem) {
         if let tab = resolveTab(from: sender) { delegate?.tabBarDidSelectTab(tab) }
+    }
+
+    @objc private func onPrevious() { delegate?.tabBarDidSelectPrevious() }
+    @objc private func onReopen() { delegate?.tabBarDidReopen() }
+    @objc private func onToggleRecent() { settings.recentSwitch.toggle() }
+    @objc private func onGrouping(_ sender: NSMenuItem) {
+        if let raw = sender.representedObject as? String, let mode = TabGrouping(rawValue: raw) { settings.grouping = mode }
+    }
+    @objc private func onGroup(_ sender: NSMenuItem) {
+        if let tab = resolveTab(from: sender) { delegate?.tabBarDidRequestGroup(tab) }
     }
 
     @objc private func onCtxPin(_ sender: NSMenuItem) {
@@ -877,9 +953,8 @@ final class TabBarContentView: NSView, NSViewToolTipOwner {
     }
 
     @objc private func onCtxCopyPath(_ sender: NSMenuItem) {
-        if let tab = resolveTab(from: sender), let path = tab.documentPath {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(path, forType: .string)
+        if let tab = resolveTab(from: sender), let path = tab.documentPath, let part = PathPart(rawValue: sender.title) {
+            if !part.copy(path, to: .general) { NSSound.beep() }
         }
     }
 

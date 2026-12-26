@@ -28,12 +28,14 @@ enum MenuBarIconMode: String, Codable, CaseIterable {
 }
 
 enum TabWidthMode: String, Codable, CaseIterable {
+    case smart
     case compact = "compact"
     case normal = "normal"
     case wide = "wide"
 
     var minWidth: CGFloat {
         switch self {
+        case .smart: return 76
         case .compact: return 68
         case .normal: return 90
         case .wide: return 120
@@ -42,6 +44,7 @@ enum TabWidthMode: String, Codable, CaseIterable {
 
     var maxWidth: CGFloat {
         switch self {
+        case .smart: return 250
         case .compact: return 140
         case .normal: return 200
         case .wide: return 260
@@ -50,6 +53,7 @@ enum TabWidthMode: String, Codable, CaseIterable {
 
     var displayName: String {
         switch self {
+        case .smart: return "智能"
         case .compact: return "紧凑"
         case .normal: return "标准"
         case .wide: return "宽敞"
@@ -145,7 +149,9 @@ struct OfficeTabItem {
     let stableKey: String
     let element: AXUIElement
     let title: String
-    let displayTitle: String
+    var displayTitle: String
+    var group: String? = nil
+    var customGroup: String? = nil
     let isActive: Bool
     let isMinimized: Bool
     let isFullScreen: Bool
@@ -156,7 +162,7 @@ struct OfficeTabItem {
     let documentPath: String?
 
     var snapshotSignature: String {
-        "\(id)|\(stableKey)|\(displayTitle)|\(isActive)|\(isMinimized)|\(isPinned)|\(isEdited)|\(customColorHex ?? "")"
+        "\(id)|\(stableKey)|\(displayTitle)|\(group ?? "")|\(isActive)|\(isMinimized)|\(isPinned)|\(isEdited)|\(customColorHex ?? "")"
     }
 }
 
@@ -177,4 +183,21 @@ struct TabSession: Codable, Identifiable, Equatable {
     var name: String
     var createdAt: Date
     var docs: [SessionDoc]
+}
+
+enum TabModifier: String, CaseIterable {
+    case control = "⌃", controlOption = "⌃⌥", commandOption = "⌘⌥", command = "⌘", disabled = "禁用"
+
+    func matches(ctrl: Bool, alt: Bool, cmd: Bool) -> Bool {
+        switch self {
+        case .control: return ctrl && !alt && !cmd
+        case .controlOption: return ctrl && alt && !cmd
+        case .commandOption: return !ctrl && alt && cmd
+        case .command: return !ctrl && !alt && cmd
+        case .disabled: return false
+        }
+    }
+
+    static let standard: [Self] = [.control, .controlOption, .commandOption, .disabled]
+    static let hide: [Self] = [.controlOption, .command, .disabled]
 }

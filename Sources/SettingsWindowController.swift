@@ -11,7 +11,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTa
 
     private var enabledCheck, excelCheck, wordCheck, pptCheck, launchOnOfficeCheck, autoQuitCheck, launchCheck, syncFrameCheck: NSButton!
     private var unsavedDotCheck, tooltipCheck, dblClickCloseCheck, dblClickNewCheck, autoAvoidCheck: NSButton!
-    private var quickSearchCheck, hideShortcutCheck: NSButton!
+    private var recentCheck, reopenCheck: NSButton!
+    private var searchPopup, hidePopup, cyclePopup: NSPopUpButton!
     private var menuBarModePopup, barStylePopup, widthModePopup, fontSizePopup, shortcutModPopup: NSPopUpButton!
     private var leftInsetLabel, rightInsetLabel: NSTextField!
     private var leftInsetSlider, rightInsetSlider: NSSlider!
@@ -153,8 +154,12 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTa
         rightInsetLabel = rLabel; rightInsetSlider = rSlider
 
         shortcutModPopup = makePopup(ShortcutModifier.allCases.map { $0.displayName })
-        quickSearchCheck = makeCheck("启用快速搜索快捷键 (⌃K)")
-        hideShortcutCheck = makeCheck("启用隐藏 / 恢复标签栏快捷键 (⌘H)")
+        func choices(_ modifiers: [TabModifier], _ key: String) -> [String] {
+            modifiers.map { $0.rawValue + ($0 == .disabled ? "" : key) }
+        }
+        searchPopup = makePopup(choices(TabModifier.standard, "K"))
+        hidePopup = makePopup(choices(TabModifier.hide, "H"))
+        cyclePopup = makePopup(choices(TabModifier.standard, "Tab"))
 
         let appRow = NSStackView(views: [excelCheck, wordCheck, pptCheck])
         appRow.orientation = .horizontal
@@ -183,13 +188,17 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTa
             leftRow, rightRow, hintRow,
         ], spacing: 8)
 
-        let fixedHeader = NSTextField(labelWithString: "固定快捷键：")
+        recentCheck = makeCheck("切换键优先返回上次使用的标签")
+        reopenCheck = makeCheck("重新打开刚关闭的本地文档 (⇧⌘T)")
+        let fixedHeader = NSTextField(labelWithString: "操作提示：")
         fixedHeader.font = NSFont.boldSystemFont(ofSize: 11)
         fixedHeader.textColor = .secondaryLabelColor
         let shortcutsTab = makeVStack([
             makeRow("数字直达快捷键：", control: shortcutModPopup),
-            quickSearchCheck, hideShortcutCheck, fixedHeader,
-            makeCaption("• ⌃Tab / ⌃⇧Tab：切换下一个 / 上一个标签\n• 鼠标中键点击标签：关闭标签\n• 滚轮 / 触控板左右滑：滚动标签栏"),
+            makeRow("快速搜索：", control: searchPopup),
+            makeRow("隐藏或恢复：", control: hidePopup),
+            makeRow("切换标签：", control: cyclePopup), recentCheck, reopenCheck, fixedHeader,
+            makeCaption("• 切换标签时按住 ⇧ 可反向切换\n• 鼠标中键点击标签：关闭标签\n• 滚轮 / 触控板左右滑：滚动标签栏"),
         ], spacing: 12)
 
         let tabView = NSTabView(frame: NSRect(x: 12, y: 12, width: 456, height: 456))
@@ -286,8 +295,11 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTa
         rightInsetLabel.stringValue = "默认右侧留白 (\(Int(store.titlebarRightInset)) pt)"
 
         if let idx = ShortcutModifier.allCases.firstIndex(of: store.numberShortcutModifier) { shortcutModPopup.selectItem(at: idx) }
-        quickSearchCheck.state = store.enableQuickSearchShortcut ? .on : .off
-        hideShortcutCheck.state = store.enableHideShortcut ? .on : .off
+        hidePopup.selectItem(at: TabModifier.hide.firstIndex(of: store.hideModifier) ?? 0)
+        searchPopup.selectItem(at: TabModifier.standard.firstIndex(of: store.searchModifier) ?? 0)
+        recentCheck.state = store.recentSwitch ? .on : .off
+        reopenCheck.state = store.reopenShortcut ? .on : .off
+        cyclePopup.selectItem(at: TabModifier.standard.firstIndex(of: store.cycleModifier) ?? 0)
         reloadSessions()
     }
 
@@ -302,28 +314,31 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTa
         guard !isReloading else { return }
         let on = (sender.state == .on)
         switch sender {
+        case recentCheck: store.recentSwitch = on
+        case reopenCheck: store.reopenShortcut = on
         case enabledCheck: store.isEnabled = on
         case excelCheck: store.setAppEnabled(on, bundleID: "com.microsoft.Excel")
         case wordCheck: store.setAppEnabled(on, bundleID: "com.microsoft.Word")
         case pptCheck: store.setAppEnabled(on, bundleID: "com.microsoft.Powerpoint")
-        case launchOnOfficeCheck:
-            store.launchOnOfficeOpen = on
-            launchOnOfficeCheck.state = store.launchOnOfficeOpen ? .on : .off
-            launchCheck.state = store.launchAtLogin ? .on : .off
-        case autoQuitCheck:
-            store.autoQuitWhenOfficeExits = on
-        case launchCheck:
-            store.launchAtLogin = on
-            launchCheck.state = store.launchAtLogin ? .on : .off
-            launchOnOfficeCheck.state = store.launchOnOfficeOpen ? .on : .off
+        case launchOnOfficeCheck, launchCheck:
+            let watcher = sender === launchOnOfficeCheck
+            launchOnOfficeCheck.isEnabled = false
+            launchCheck.isEnabled = false
+            DispatchQueue.global(qos: .userInitiated).async { [weak self, store] in
+                if watcher { store.launchOnOfficeOpen = on } else { store.launchAtLogin = on }
+                DispatchQueue.main.async {
+                    self?.launchOnOfficeCheck.isEnabled = true
+                    self?.launchCheck.isEnabled = true
+                    self?.reload()
+                }
+            }
+        case autoQuitCheck: store.autoQuitWhenOfficeExits = on
         case syncFrameCheck: store.syncWindowFrame = on
         case unsavedDotCheck: store.showUnsavedDot = on
         case tooltipCheck: store.showFilePathTooltip = on
         case dblClickCloseCheck: store.doubleClickToClose = on
         case dblClickNewCheck: store.doubleClickBlankToNew = on
         case autoAvoidCheck: store.autoAvoidTitlebarButtons = on
-        case quickSearchCheck: store.enableQuickSearchShortcut = on
-        case hideShortcutCheck: store.enableHideShortcut = on
         default: break
         }
     }
@@ -336,6 +351,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTa
         case barStylePopup where idx >= 0 && idx < BarStyle.allCases.count: store.barStyle = BarStyle.allCases[idx]
         case widthModePopup where idx >= 0 && idx < TabWidthMode.allCases.count: store.tabWidthMode = TabWidthMode.allCases[idx]
         case fontSizePopup where idx >= 0 && idx < 3: store.tabFontSize = [11, 12, 13][idx]
+        case hidePopup where TabModifier.hide.indices.contains(idx): store.hideModifier = TabModifier.hide[idx]
+        case searchPopup where TabModifier.standard.indices.contains(idx): store.searchModifier = TabModifier.standard[idx]
+        case cyclePopup where TabModifier.standard.indices.contains(idx): store.cycleModifier = TabModifier.standard[idx]
         case shortcutModPopup where idx >= 0 && idx < ShortcutModifier.allCases.count: store.numberShortcutModifier = ShortcutModifier.allCases[idx]
         default: break
         }
